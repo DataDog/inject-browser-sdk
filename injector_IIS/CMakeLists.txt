@@ -63,7 +63,7 @@ FetchContent_Declare(
 # Set any global configuration variables such as `Rust_TOOLCHAIN` before this line!
 FetchContent_MakeAvailable(Corrosion)
 
-# rapidjson
+# rapidjson: unit tests only. The DLL must not link it.
 FetchContent_Declare(
   rapidjson
   GIT_REPOSITORY https://github.com/Tencent/rapidjson.git
@@ -177,7 +177,7 @@ endif ()
 
 target_link_libraries(iis_injector-objects
   PUBLIC
-  inject_browser_sdk_ffi dd-trace-cpp::static rapidjson
+  inject_browser_sdk_ffi dd-trace-cpp::static
   ws2_32.lib
   oleaut32.lib)
 

@@ -70,11 +70,11 @@ will not pull it.
 call. `<dir>` is the concrete version directory, symlink resolved:
 
 ```
-powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; try { . '<dir>\installer\RUMTools.ps1'; Install-Datadog-RUMModule -PackagePath '<dir>' } catch { Write-Error $_; exit 1 }"
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; . '<dir>\installer\RUMTools.ps1'; Install-Datadog-RUMModule -PackagePath '<dir>'"
 ```
 
-and the same with `Uninstall-Datadog-RUMModule`. A non-zero exit code is a
-failure, and Fleet rolls back.
+and the same with `Uninstall-Datadog-RUMModule`. An error exits non-zero,
+which fails the hook and the operation.
 
 `Install-Datadog-RUMModule` is idempotent and does what the MSI does
 (`injector_IIS_installer/Product.wxs`):
@@ -89,15 +89,23 @@ failure, and Fleet rolls back.
    If `DDRumModule` already points into this package, only its image changes.
 
 Running it with another version directory switches IIS to that version. IIS
-recycles the worker processes when `globalModules` changes, so neither an
-install, an upgrade nor an uninstall needs `iisreset`, and the old version
-directory is not locked afterwards. So the hooks only need `postInstall`,
-`preRemove`, `postStartExperiment` (install with the experiment directory) and
+recycles the worker processes when `globalModules` changes, so no step needs
+`iisreset`. The hooks are `postInstall`, `preRemove` (does nothing on upgrade),
+`postStartExperiment` (install with the experiment directory) and
 `preStopExperiment` (install with the stable directory). `postPromoteExperiment`
 has nothing to do: the module already points at the experiment directory.
 
+On upgrade, the installer removes old version directories before it runs the
+new version's `postInstall`. The old DLL is still loaded then, and
+`applicationHost.config` still points at it. So an agent `AsyncPreRemoveHook`
+keeps a version directory while `applicationHost.config` references its DLL,
+and a later cleanup deletes it.
+
 `Uninstall-Datadog-RUMModule` unregisters `DDRumModule`, removes the
-`datadogRumServer` element and the event source. It keeps:
+`datadogRumServer` element and the event source. The installer deletes the
+package directory right after, so it then waits, up to 120 seconds, until no
+worker process loads the DLL. On timeout it warns and succeeds: the delete
+fails and Fleet retries the remove. It keeps:
 
 - the schema and both section declarations. Without them, IIS returns 500.19
   for every site that still has a `datadogRum` section.
@@ -105,8 +113,10 @@ has nothing to do: the module already points at the experiment directory.
   keeps the customer configuration for a later reinstall. It does nothing once
   the module is gone.
 
-Both functions do nothing when IIS is not installed. `Install-Datadog-RUMModule`
-then warns: reinstall the package after installing IIS.
+Both functions do nothing when IIS is not installed (no `appcmd.exe`).
+`Install-Datadog-RUMModule` then warns: reinstall the package after installing
+IIS. If IIS is there but `Microsoft.Web.Administration` does not load, both
+fail.
 
 The MSI and the package cannot both own `DDRumModule`. When it is registered
 from outside the package root (`datadog-apm-library-iis-rum\`), install fails

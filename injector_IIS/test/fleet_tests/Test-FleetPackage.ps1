@@ -9,6 +9,7 @@
 
 $ErrorActionPreference = "Stop"
 Import-Module WebAdministration
+. "C:\inject-browser-sdk\injector_IIS\resources\RUMTools.ps1"
 
 $repo = "C:\inject-browser-sdk"
 $packages = "C:\ProgramData\Datadog\Installer\packages\datadog-apm-library-iis-rum"
@@ -57,12 +58,15 @@ function New-PackageVersion($Version) {
     return $dir
 }
 
-# Same command line as the Datadog Agent Fleet hooks. Returns the exit code.
+# Same command line as the Datadog Agent Fleet hooks. Returns the exit code and
+# keeps the output, stderr included, in $script:hookOutput.
 function Invoke-Hook($Function, $Dir) {
-    $command = '$ErrorActionPreference = ''Stop''; try {{ . ''{0}\installer\RUMTools.ps1''; {1} -PackagePath ''{0}'' }} catch {{ Write-Error $_; exit 1 }}' -f $Dir, $Function
+    $command = '$ErrorActionPreference = ''Stop''; . ''{0}\installer\RUMTools.ps1''; {1} -PackagePath ''{0}''' -f $Dir, $Function
     $ErrorActionPreference = "Continue"
-    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $command | Out-Host
-    return $LASTEXITCODE
+    $script:hookOutput = (& powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $command 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    $exitCode = $LASTEXITCODE
+    Write-Host $script:hookOutput
+    return $exitCode
 }
 
 function New-TestSite($Name, $Port) {
@@ -105,11 +109,6 @@ function Get-NodeShape($Node) {
     return ($path -join "/") + " " + ($attributes -join " ")
 }
 
-function Get-LoadedImages {
-    return ,@(Get-Process w3wp -ErrorAction SilentlyContinue | ForEach-Object { $_.Modules } |
-        Where-Object { $_.ModuleName -eq "injector_IIS.dll" } | ForEach-Object { $_.FileName })
-}
-
 # Fleet deletes old version directories, so no worker may keep the DLL open.
 function Test-Unlocked($Path) {
     try {
@@ -123,7 +122,7 @@ function Test-Unlocked($Path) {
 function Wait-Loaded($Port, $Dll) {
     Wait-Until "w3wp loads only $Dll" {
         Test-Injected $Port | Out-Null
-        $images = Get-LoadedImages
+        $images = Get-Datadog-RUMLoadedImages
         $images.Count -gt 0 -and -not ($images | Where-Object { $_ -ne $Dll })
     }
 }
@@ -196,6 +195,8 @@ try {
 
     Write-Host "== Uninstall twice"
     Assert ((Invoke-Hook "Uninstall-Datadog-RUMModule" $v1) -eq 0) "first uninstall succeeds"
+    Assert ((Get-Datadog-RUMLoadedImages).Count -eq 0) "no w3wp loads the DLL when uninstall returns"
+    Assert (Test-Unlocked $v1Dll) "1.0.0 DLL not locked when uninstall returns"
     Assert ((Invoke-Hook "Uninstall-Datadog-RUMModule" $v1) -eq 0) "second uninstall succeeds"
     $xml = Get-AppHost
     Assert ((Get-ModuleNodes $xml "globalModules").Count -eq 0) "DDRumModule gone from globalModules"
@@ -207,7 +208,6 @@ try {
     Assert (-not (Test-Path $eventSource)) "event source removed"
     Assert (Get-WebConfiguration -PSPath "MACHINE/WEBROOT/APPHOST/FleetRumOn" -Filter "system.webServer/datadogRum/option") "FleetRumOn datadogRum section kept"
     Wait-Until "FleetRumOn returns 200 and is not injected" { -not (Test-Injected 8180) }
-    Wait-Until "1.0.0 DLL not locked" { Test-Unlocked $v1Dll }
 
     Write-Host "== Module registered by the MSI"
     New-Item -ItemType Directory -Force -Path "C:\MsiRum" | Out-Null
@@ -220,6 +220,8 @@ try {
     Write-Host "appcmd install module:     $($appcmdShapes -join ' | ')"
     Assert (($fleetShapes -join "|") -eq ($appcmdShapes -join "|")) "Install-Datadog-RUMModule writes the same entries as appcmd"
     Assert ((Invoke-Hook "Install-Datadog-RUMModule" $v2) -ne 0) "install fails when the MSI owns DDRumModule"
+    # The console wraps long lines.
+    Assert (($script:hookOutput -replace "\s", "").Contains("UninstalltheMSIfirst")) "install failure shows the error message"
     Assert ((Get-ModuleNodes (Get-AppHost) "globalModules")[0].image -eq "C:\MsiRum\injector_IIS.dll") "MSI module image unchanged after install"
     Assert ((Invoke-Hook "Uninstall-Datadog-RUMModule" $v2) -eq 0) "uninstall succeeds when the MSI owns DDRumModule"
     Assert ((Get-ModuleNodes (Get-AppHost) "globalModules").Count -eq 1) "MSI module kept after uninstall"

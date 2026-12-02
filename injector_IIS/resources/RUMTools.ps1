@@ -187,7 +187,8 @@ function Uninstall-Datadog-RUMConfiguration {
     }
 }
 
-# Returns a ServerManager, or $null when IIS is not installed.
+# Returns a ServerManager, or $null when IIS is not installed. Throws when the
+# Microsoft.Web.Administration assembly cannot be loaded.
 function Get-Datadog-RUMServerManager {
     $inetsrv = Join-Path $env:SystemRoot "System32\inetsrv"
     if (-not (Test-Path (Join-Path $inetsrv "appcmd.exe"))) {
@@ -198,13 +199,22 @@ function Get-Datadog-RUMServerManager {
         Add-Type -Path $assembly
     } else {
         # Without the IIS management console, the assembly is only in the GAC.
-        try {
-            Add-Type -AssemblyName "Microsoft.Web.Administration, Version=7.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35"
-        } catch {
-            return $null
-        }
+        Add-Type -AssemblyName "Microsoft.Web.Administration, Version=7.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35"
     }
     return New-Object Microsoft.Web.Administration.ServerManager
+}
+
+# Paths of the injector_IIS.dll files loaded by IIS worker processes.
+function Get-Datadog-RUMLoadedImages {
+    $images = @()
+    foreach ($process in Get-Process w3wp -ErrorAction SilentlyContinue) {
+        try {
+            $images += @($process.Modules | Where-Object { $_.ModuleName -eq "injector_IIS.dll" } | ForEach-Object { $_.FileName })
+        } catch {
+            # The process exited while being read.
+        }
+    }
+    return ,$images
 }
 
 function Get-Datadog-RUMModuleEntry {
@@ -361,4 +371,17 @@ function Uninstall-Datadog-RUMModule {
         Remove-Item -Path $eventSource -Recurse -Force
     }
     Write-Host "Unregistered DDRumModule"
+
+    if (-not $module) {
+        return
+    }
+    # Fleet deletes the package directory next. Draining workers still map the DLL.
+    $deadline = (Get-Date).AddSeconds(120)
+    while (Get-Datadog-RUMLoadedImages | Where-Object { Test-Datadog-RUMModuleFleetOwned -Image $_ -PackagePath $PackagePath }) {
+        if ((Get-Date) -gt $deadline) {
+            Write-Warning "IIS worker processes still load DDRumModule after 120 seconds. The package files may stay locked."
+            return
+        }
+        Start-Sleep -Seconds 1
+    }
 }

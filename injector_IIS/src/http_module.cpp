@@ -636,6 +636,7 @@ ModuleContext* try_cache_per_location_context(IHttpContext& http_context, Module
   auto new_ctx = std::make_unique<ModuleContext>();
   new_ctx->logger = app_ctx.logger;
   new_ctx->server = app_ctx.server;
+  new_ctx->stable_config = app_ctx.stable_config;
 
   // Cache even on Error: avoids retrying a broken COM read every request.
   // Recovery happens via OnGlobalConfigurationChange.

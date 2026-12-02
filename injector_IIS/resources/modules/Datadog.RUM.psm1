@@ -103,7 +103,10 @@ function New-Datadog-RUMConfiguration {
     Write-Warning "A configuration file for exists for the site '$IISSite'. The existing file will be overwritten with new settings."
   }
 
-  Set-WebConfigurationProperty -PSPath $psPath -Filter $sectionPath -Name "." -Value @{enabled="true";version="6"}
+  # Leave `enabled` and `version` to their defaults, so stable configuration can set them.
+  foreach ($attribute in @("enabled", "version")) {
+    Clear-WebConfiguration -PSPath $psPath -Filter "$sectionPath/@$attribute"
+  }
 
   foreach($key in $rumConfig.Keys) {
     $value = $rumConfig[$key]

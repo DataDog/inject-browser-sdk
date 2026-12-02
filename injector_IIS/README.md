@@ -104,6 +104,46 @@ URL Rewrite only sets a server variable it is allowed to. Allow this one once pe
   /commit:apphost
 ```
 
+### Stable configuration
+
+The module also reads RUM settings from the Datadog Agent stable configuration, so RUM can be
+enabled with no `datadogRum` section. It reads two files:
+
+- `C:\ProgramData\Datadog\application_monitoring.yaml` (local)
+- `C:\ProgramData\Datadog\managed\datadog-agent\stable\application_monitoring.yaml` (managed by
+  Fleet Automation, wins over the local file)
+
+```yaml
+apm_configuration_default:
+  DD_RUM_APPLICATION_ID: "<DATADOG_APPLICATION_ID>"
+  DD_RUM_CLIENT_TOKEN: "<DATADOG_CLIENT_TOKEN>"
+  DD_RUM_SITE: "<DATADOG_SITE>"
+```
+
+The supported keys are the same as for the other servers: `DD_RUM_ENABLED`,
+`DD_RUM_MAJOR_VERSION`, `DD_RUM_APPLICATION_ID`, `DD_RUM_CLIENT_TOKEN`, `DD_RUM_SITE`,
+`DD_RUM_SERVICE`, `DD_RUM_ENVIRONMENT`, `DD_RUM_VERSION`, `DD_RUM_SESSION_SAMPLE_RATE`,
+`DD_RUM_SESSION_REPLAY_SAMPLE_RATE`, `DD_RUM_TRACK_USER_INTERACTIONS`, `DD_RUM_TRACK_RESOURCES`,
+`DD_RUM_TRACK_LONG_TASKS`, `DD_RUM_DEFAULT_PRIVACY_LEVEL` and `DD_RUM_REMOTE_CONFIGURATION_ID`.
+Rules match the `iis` language.
+
+How the two sources combine:
+
+- `DD_RUM_ENABLED: false` in stable configuration always disables RUM, even with
+  `enabled="true"` in the `datadogRum` section.
+- `enabled="false"` in the `datadogRum` section disables RUM for that path.
+- Otherwise each `option` of the `datadogRum` section, and its `version` attribute, win over the
+  matching stable configuration key.
+- If the stable configuration is invalid, a path with `option` values or a `version` uses only
+  them, so they must then be complete on their own. A path with neither is not injected.
+
+Each IIS worker process reads the files once, when it starts. Recycle the application pools to
+apply a change.
+
+Sites set up by older versions of `New-Datadog-RUMConfiguration` have `version="6"` in their
+`datadogRum` section, which hides `DD_RUM_MAJOR_VERSION`. Remove the attribute to let stable
+configuration choose the version.
+
 ## Build/installation steps
 1. Configure the project
 ```sh

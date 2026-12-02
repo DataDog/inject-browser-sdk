@@ -105,7 +105,7 @@ and a later cleanup deletes it.
 `datadogRumServer` element and the event source. The installer deletes the
 package directory right after, so it then waits, up to 120 seconds, until no
 worker process loads the DLL. On timeout it warns and succeeds: the delete
-fails and Fleet retries the remove. It keeps:
+then fails, and running the remove again finishes it. It keeps:
 
 - the schema and both section declarations. Without them, IIS returns 500.19
   for every site that still has a `datadogRum` section.

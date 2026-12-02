@@ -123,8 +123,8 @@ from outside the package root (`datadog-apm-library-iis-rum\`), install fails
 and asks to uninstall the MSI first, which also removes the RUM configuration of
 every site. Uninstall then changes nothing.
 
-`test/fleet_tests/Test-FleetPackage.ps1` tests all of this in the GitHub `iis`
-workflow.
+`test/fleet_tests/Test-FleetPackage.ps1` tests the PowerShell side in the GitHub
+`iis` workflow. The agent hooks are tested in datadog-agent.
 
 ### Other agent-side gaps
 

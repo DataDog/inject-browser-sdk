@@ -88,7 +88,7 @@ function Get-AppHost {
 }
 
 function Get-ModuleNodes($Xml, $Section) {
-    return @($Xml.SelectNodes("//$Section/add[@name='DDRumModule']"))
+    return ,@($Xml.SelectNodes("//$Section/add[@name='DDRumModule']"))
 }
 
 # Where an entry is and its attributes, without the image.
@@ -106,7 +106,7 @@ function Get-NodeShape($Node) {
 }
 
 function Get-LoadedImages {
-    return @(Get-Process w3wp -ErrorAction SilentlyContinue | ForEach-Object { $_.Modules } |
+    return ,@(Get-Process w3wp -ErrorAction SilentlyContinue | ForEach-Object { $_.Modules } |
         Where-Object { $_.ModuleName -eq "injector_IIS.dll" } | ForEach-Object { $_.FileName })
 }
 

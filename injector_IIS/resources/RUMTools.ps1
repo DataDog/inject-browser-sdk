@@ -255,7 +255,8 @@ function Install-Datadog-RUMModule {
         return
     }
 
-    $image = Join-Path $PackagePath "library\injector_IIS.dll"
+    # Typed: COM rejects the PSObject that Join-Path returns.
+    [string]$image = Join-Path $PackagePath "library\injector_IIS.dll"
     $config = $serverManager.GetApplicationHostConfiguration()
     $globalModules = $config.GetSection("system.webServer/globalModules").GetCollection()
     $module = Get-Datadog-RUMModuleEntry $globalModules

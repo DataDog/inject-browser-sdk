@@ -1,5 +1,3 @@
-Import-Module WebAdministration
-
 <#
 .SYNOPSIS
     Migrates RUM configuration from JSON into IIS Site or Application web.config
@@ -9,6 +7,8 @@ Import-Module WebAdministration
     directories into IIS Site or Application configurations. 
 #>
 function Migrate-Datadog-RUMConfiguration {
+    Import-Module WebAdministration
+
     function Migrate-Directory {
         param (
             [Parameter(Mandatory=$true)]
@@ -86,6 +86,8 @@ The Uninstall-Datadog-RUMConfiguration function removes Datadog RUM configuratio
 from all IIS sites and their nested applications at any depth.
 #>
 function Uninstall-Datadog-RUMConfiguration {
+    Import-Module WebAdministration
+
     function Remove-DatadogRumFromApp {
         param (
             [string]$SiteName,
@@ -183,4 +185,168 @@ function Uninstall-Datadog-RUMConfiguration {
         Remove-DatadogRumFromApp -SiteName $site.Name -AppPath ""
         Remove-DatadogRumFromLocations -SiteName $site.Name
     }
+}
+
+# Returns a ServerManager, or $null when IIS is not installed.
+function Get-Datadog-RUMServerManager {
+    $inetsrv = Join-Path $env:SystemRoot "System32\inetsrv"
+    $assembly = Join-Path $inetsrv "Microsoft.Web.Administration.dll"
+    if (-not (Test-Path (Join-Path $inetsrv "appcmd.exe")) -or -not (Test-Path $assembly)) {
+        return $null
+    }
+    Add-Type -Path $assembly
+    return New-Object Microsoft.Web.Administration.ServerManager
+}
+
+function Get-Datadog-RUMModuleEntry {
+    param ($Collection)
+
+    foreach ($entry in $Collection) {
+        if ($entry["name"] -eq "DDRumModule") {
+            return $entry
+        }
+    }
+    return $null
+}
+
+# The Fleet package root holds every version directory. An image outside of it
+# belongs to the MSI.
+function Test-Datadog-RUMModuleFleetOwned {
+    param (
+        [Parameter(Mandatory=$true)]
+        [string]$Image,
+
+        [Parameter(Mandatory=$true)]
+        [string]$PackagePath
+    )
+
+    $root = [System.IO.Path]::GetFullPath((Split-Path -Parent $PackagePath)).TrimEnd("\") + "\"
+    $path = [System.IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($Image))
+    return $path.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)
+}
+
+<#
+.SYNOPSIS
+    Registers the RUM module of a Fleet package version with IIS.
+
+.DESCRIPTION
+    Called by the Datadog Agent Fleet hooks with the version directory.
+    Safe to run again, and to run with another version to switch to it.
+    Does nothing when IIS is not installed.
+#>
+function Install-Datadog-RUMModule {
+    param (
+        [Parameter(Mandatory=$true)]
+        [string]$PackagePath
+    )
+
+    $serverManager = Get-Datadog-RUMServerManager
+    if (-not $serverManager) {
+        Write-Warning "IIS is not installed, the Datadog RUM module is not registered. Reinstall this package after installing IIS."
+        return
+    }
+
+    $image = Join-Path $PackagePath "library\injector_IIS.dll"
+    $config = $serverManager.GetApplicationHostConfiguration()
+    $globalModules = $config.GetSection("system.webServer/globalModules").GetCollection()
+    $module = Get-Datadog-RUMModuleEntry $globalModules
+    if ($module -and -not (Test-Datadog-RUMModuleFleetOwned -Image $module["image"] -PackagePath $PackagePath)) {
+        throw "DDRumModule is already registered from '$($module["image"])', most likely by the Datadog RUM MSI. Uninstall the MSI first. The MSI uninstall removes the RUM configuration of every site."
+    }
+
+    # IIS needs the schema to parse the sections declared below.
+    Copy-Item -Path (Join-Path $PackagePath "schema\RUM_schema.xml") `
+        -Destination (Join-Path $env:SystemRoot "System32\inetsrv\config\schema\RUM_schema.xml") -Force
+
+    $eventSource = "HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\Datadog-RUM-Instrumentation"
+    if (-not (Test-Path $eventSource)) {
+        New-Item -Path $eventSource | Out-Null
+    }
+    New-ItemProperty -Path $eventSource -Name "EventMessageFile" -PropertyType ExpandString -Value $image -Force | Out-Null
+    New-ItemProperty -Path $eventSource -Name "TypesSupported" -PropertyType DWord -Value 7 -Force | Out-Null
+
+    $groups = $config.RootSectionGroup.SectionGroups
+    $webServer = $groups | Where-Object { $_.Name -eq "system.webServer" }
+    if (-not ($webServer.Sections | Where-Object { $_.Name -eq "datadogRum" })) {
+        $section = $webServer.Sections.Add("datadogRum")
+        $section.OverrideModeDefault = "Allow"
+    }
+    $appHost = $groups | Where-Object { $_.Name -eq "system.applicationHost" }
+    if (-not ($appHost.Sections | Where-Object { $_.Name -eq "datadogRumServer" })) {
+        $section = $appHost.Sections.Add("datadogRumServer")
+        $section.AllowDefinition = "AppHostOnly"
+        $section.OverrideModeDefault = "Deny"
+    }
+
+    # Same entries as `appcmd install module /precondition:bitness64`.
+    if (-not $module) {
+        $module = $globalModules.CreateElement("add")
+        $module["name"] = "DDRumModule"
+        $globalModules.Add($module) | Out-Null
+    }
+    $module["image"] = $image
+    $module["preCondition"] = "bitness64"
+
+    $modules = $config.GetSection("system.webServer/modules").GetCollection()
+    if (-not (Get-Datadog-RUMModuleEntry $modules)) {
+        $entry = $modules.CreateElement("add")
+        $entry["name"] = "DDRumModule"
+        $modules.Add($entry) | Out-Null
+    }
+
+    $serverManager.CommitChanges()
+    Write-Host "Registered DDRumModule from '$image'"
+}
+
+<#
+.SYNOPSIS
+    Unregisters the RUM module of a Fleet package from IIS.
+
+.DESCRIPTION
+    Called by the Datadog Agent Fleet hooks with the version directory.
+    Keeps the schema, the section declarations and the datadogRum section of
+    each site: IIS returns 500.19 for a site whose datadogRum section has no
+    declaration, and the sections do nothing once the module is gone.
+    Leaves a module registered by the MSI untouched.
+#>
+function Uninstall-Datadog-RUMModule {
+    param (
+        [Parameter(Mandatory=$true)]
+        [string]$PackagePath
+    )
+
+    $serverManager = Get-Datadog-RUMServerManager
+    if (-not $serverManager) {
+        return
+    }
+
+    $config = $serverManager.GetApplicationHostConfiguration()
+    $globalModules = $config.GetSection("system.webServer/globalModules").GetCollection()
+    $module = Get-Datadog-RUMModuleEntry $globalModules
+    if ($module) {
+        if (-not (Test-Datadog-RUMModuleFleetOwned -Image $module["image"] -PackagePath $PackagePath)) {
+            Write-Warning "DDRumModule is registered from '$($module["image"])', not by this package. Leaving it in place."
+            return
+        }
+        $globalModules.Remove($module)
+    }
+
+    $modules = $config.GetSection("system.webServer/modules").GetCollection()
+    $entry = Get-Datadog-RUMModuleEntry $modules
+    if ($entry) {
+        $modules.Remove($entry)
+    }
+
+    $appHost = $config.RootSectionGroup.SectionGroups | Where-Object { $_.Name -eq "system.applicationHost" }
+    if ($appHost.Sections | Where-Object { $_.Name -eq "datadogRumServer" }) {
+        $config.GetSection("system.applicationHost/datadogRumServer").RevertToParent()
+    }
+
+    $serverManager.CommitChanges()
+
+    $eventSource = "HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\Datadog-RUM-Instrumentation"
+    if (Test-Path $eventSource) {
+        Remove-Item -Path $eventSource -Recurse -Force
+    }
+    Write-Host "Unregistered DDRumModule"
 }

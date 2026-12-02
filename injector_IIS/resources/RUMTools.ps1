@@ -190,11 +190,20 @@ function Uninstall-Datadog-RUMConfiguration {
 # Returns a ServerManager, or $null when IIS is not installed.
 function Get-Datadog-RUMServerManager {
     $inetsrv = Join-Path $env:SystemRoot "System32\inetsrv"
-    $assembly = Join-Path $inetsrv "Microsoft.Web.Administration.dll"
-    if (-not (Test-Path (Join-Path $inetsrv "appcmd.exe")) -or -not (Test-Path $assembly)) {
+    if (-not (Test-Path (Join-Path $inetsrv "appcmd.exe"))) {
         return $null
     }
-    Add-Type -Path $assembly
+    $assembly = Join-Path $inetsrv "Microsoft.Web.Administration.dll"
+    if (Test-Path $assembly) {
+        Add-Type -Path $assembly
+    } else {
+        # Without the IIS management console, the assembly is only in the GAC.
+        try {
+            Add-Type -AssemblyName "Microsoft.Web.Administration, Version=7.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35"
+        } catch {
+            return $null
+        }
+    }
     return New-Object Microsoft.Web.Administration.ServerManager
 }
 

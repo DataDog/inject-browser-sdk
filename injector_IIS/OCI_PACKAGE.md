@@ -124,19 +124,10 @@ workflow.
 
 ### File permissions on application_monitoring.yaml
 
-This applies once the module reads stable configuration
-([#108](https://github.com/DataDog/inject-browser-sdk/pull/108)), which is not
-on `main` yet.
-
-Pawel verified on a real IIS host that `C:\ProgramData\Datadog\application_monitoring.yaml`
-as laid down by the agent is readable by `ddagentuser`, `SYSTEM` and
-`Administrators`, but **not** by the IIS worker-process identity, which is
-`ApplicationPoolIdentity` by default. The module then logs
-
-    Ignoring unusable stable configuration: Stable config error:
-    failed to read local config file: Access is denied. (os error 5)
-
-and falls back to IIS-only behaviour, so the zero-touch story silently does not
-work. Whichever component ends up owning the install (an agent-side hook, or the
-agent installer when it writes the file) has to grant read access to the worker
-identity.
+The IIS worker process runs as the application pool identity, not as
+`ddagentuser`, so it must be able to read
+`C:\ProgramData\Datadog\application_monitoring.yaml`. Since Agent 7.82
+([datadog-agent#52580](https://github.com/DataDog/datadog-agent/pull/52580)),
+the agent grants Everyone read on this file whenever it writes it. A file
+created by hand needs the same grant, or the module logs `Access is denied` and
+ignores stable configuration.

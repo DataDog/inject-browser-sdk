@@ -214,7 +214,7 @@ function Get-Datadog-RUMLoadedImages {
             # The process exited while being read.
         }
     }
-    return ,$images
+    return $images
 }
 
 function Get-Datadog-RUMModuleEntry {

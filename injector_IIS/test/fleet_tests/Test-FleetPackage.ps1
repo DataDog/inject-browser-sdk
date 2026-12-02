@@ -122,7 +122,7 @@ function Test-Unlocked($Path) {
 function Wait-Loaded($Port, $Dll) {
     Wait-Until "w3wp loads only $Dll" {
         Test-Injected $Port | Out-Null
-        $images = Get-Datadog-RUMLoadedImages
+        $images = @(Get-Datadog-RUMLoadedImages)
         $images.Count -gt 0 -and -not ($images | Where-Object { $_ -ne $Dll })
     }
 }
@@ -195,7 +195,7 @@ try {
 
     Write-Host "== Uninstall twice"
     Assert ((Invoke-Hook "Uninstall-Datadog-RUMModule" $v1) -eq 0) "first uninstall succeeds"
-    Assert ((Get-Datadog-RUMLoadedImages).Count -eq 0) "no w3wp loads the DLL when uninstall returns"
+    Assert (@(Get-Datadog-RUMLoadedImages).Count -eq 0) "no w3wp loads the DLL when uninstall returns"
     Assert (Test-Unlocked $v1Dll) "1.0.0 DLL not locked when uninstall returns"
     Assert ((Invoke-Hook "Uninstall-Datadog-RUMModule" $v1) -eq 0) "second uninstall succeeds"
     $xml = Get-AppHost

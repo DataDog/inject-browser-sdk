@@ -298,11 +298,13 @@ function Install-Datadog-RUMModule {
     $module["preCondition"] = "bitness64"
 
     $modules = $config.GetSection("system.webServer/modules").GetCollection()
-    if (-not (Get-Datadog-RUMModuleEntry $modules)) {
+    $entry = Get-Datadog-RUMModuleEntry $modules
+    if (-not $entry) {
         $entry = $modules.CreateElement("add")
         $entry["name"] = "DDRumModule"
         $modules.Add($entry) | Out-Null
     }
+    $entry["preCondition"] = "bitness64"
 
     $serverManager.CommitChanges()
     Write-Host "Registered DDRumModule from '$image'"

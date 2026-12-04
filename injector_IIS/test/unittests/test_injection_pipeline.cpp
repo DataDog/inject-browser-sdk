@@ -1112,10 +1112,11 @@ TEST(InjectionPipeline, ChunkNeitherInMemoryNorAFileIsNotInjected) {
 }
 
 // A static file as IIS serves one: a single chunk with the whole file as its range, through a
-// handle opened for overlapped I/O.
+// handle opened with `flags`.
 class StaticFile {
  public:
-  explicit StaticFile(std::string content) : content_(std::move(content)) {
+  explicit StaticFile(std::string content, DWORD flags = FILE_FLAG_OVERLAPPED)
+      : content_(std::move(content)) {
     wchar_t dir[MAX_PATH];
     wchar_t path[MAX_PATH];
     EXPECT_NE(GetTempPathW(MAX_PATH, dir), 0U);
@@ -1127,8 +1128,8 @@ class StaticFile {
     EXPECT_TRUE(
         WriteFile(writer, content_.data(), static_cast<DWORD>(content_.size()), &written, nullptr));
     CloseHandle(writer);
-    handle_ = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                          FILE_FLAG_OVERLAPPED, nullptr);
+    handle_ =
+        CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, flags, nullptr);
     EXPECT_NE(handle_, INVALID_HANDLE_VALUE);
   }
   StaticFile(const StaticFile&) = delete;
@@ -1217,29 +1218,35 @@ TEST(InjectionPipeline, StaticFiles) {
       {"head past the first read",
        "<!DOCTYPE html><html><head>" + inline_script + "</head><body>" + body, 64 * 1024},
   };
-  for (const Case& test_case : cases) {
-    SCOPED_TRACE(test_case.name);
-    ModuleUnderTest module;
-    const StaticFile file(test_case.content);
-    PreparedChunkedResponse pr;
-    serveStaticFile(module, file, pr);
+  // IIS opens a file unbuffered when it does not serve it from its cache, as on the first request
+  // for it.
+  for (const DWORD flags :
+       {DWORD{FILE_FLAG_OVERLAPPED}, DWORD{FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING}}) {
+    for (const Case& test_case : cases) {
+      SCOPED_TRACE(std::string(test_case.name) +
+                   ((flags & FILE_FLAG_NO_BUFFERING) != 0 ? ", unbuffered" : ""));
+      ModuleUnderTest module;
+      const StaticFile file(test_case.content, flags);
+      PreparedChunkedResponse pr;
+      serveStaticFile(module, file, pr);
 
-    const std::string served = file.body(pr.raw);
-    const size_t head_end = file.content().find("</head>");
-    ASSERT_GT(served.size(), file.content().size());
-    const size_t snippet_length = served.size() - file.content().size();
-    EXPECT_EQ(served.substr(0, head_end), file.content().substr(0, head_end));
-    EXPECT_NE(served.substr(head_end, snippet_length).find("DD_RUM"), std::string::npos);
-    EXPECT_EQ(served.substr(head_end + snippet_length), file.content().substr(head_end));
+      const std::string served = file.body(pr.raw);
+      const size_t head_end = file.content().find("</head>");
+      ASSERT_GT(served.size(), file.content().size());
+      const size_t snippet_length = served.size() - file.content().size();
+      EXPECT_EQ(served.substr(0, head_end), file.content().substr(0, head_end));
+      EXPECT_NE(served.substr(head_end, snippet_length).find("DD_RUM"), std::string::npos);
+      EXPECT_EQ(served.substr(head_end + snippet_length), file.content().substr(head_end));
 
-    const auto& last = pr.raw.pEntityChunks[pr.raw.EntityChunkCount - 1];
-    if (test_case.rest_from) {
-      ASSERT_EQ(last.DataChunkType, HttpDataChunkFromFileHandle);
-      EXPECT_EQ(last.FromFileHandle.ByteRange.StartingOffset.QuadPart, *test_case.rest_from);
-      EXPECT_EQ(last.FromFileHandle.ByteRange.Length.QuadPart,
-                file.content().size() - *test_case.rest_from);
-    } else {
-      EXPECT_EQ(last.DataChunkType, HttpDataChunkFromMemory);
+      const auto& last = pr.raw.pEntityChunks[pr.raw.EntityChunkCount - 1];
+      if (test_case.rest_from) {
+        ASSERT_EQ(last.DataChunkType, HttpDataChunkFromFileHandle);
+        EXPECT_EQ(last.FromFileHandle.ByteRange.StartingOffset.QuadPart, *test_case.rest_from);
+        EXPECT_EQ(last.FromFileHandle.ByteRange.Length.QuadPart,
+                  file.content().size() - *test_case.rest_from);
+      } else {
+        EXPECT_EQ(last.DataChunkType, HttpDataChunkFromMemory);
+      }
     }
   }
 }

@@ -141,8 +141,8 @@ Each IIS worker process reads the files once, when it starts. Recycle the applic
 apply a change.
 
 Sites set up by older versions of `New-Datadog-RUMConfiguration` have `version="6"` in their
-`datadogRum` section, which hides `DD_RUM_MAJOR_VERSION`. Remove the attribute to let stable
-configuration choose the version.
+`datadogRum` section, which hides `DD_RUM_MAJOR_VERSION`. Run the command again, or remove the
+attribute, to let stable configuration choose the version. The command keeps any other version.
 
 ## Build/installation steps
 1. Configure the project

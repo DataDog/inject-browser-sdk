@@ -435,18 +435,28 @@ void update_module_context(ModuleContext& ctx, const IHttpServer& server, PCWSTR
   };
 
   Snippet* snippet = make_snippet(config, ctx.stable_config, logger);
-  if (snippet != nullptr && snippet->error_code != 0 &&
-      snippet->error_code != no_rum_config_error && ctx.stable_config != nullptr) {
-    logger.error(
-        std::format("Ignoring stable configuration for this path: {}", snippet->error_message));
-    count_invalid(std::format("error_code:{}", snippet->error_code));
-    snippet_cleanup(snippet);
-    // Invalid stable configuration must not take down a site web.config configures.
+  // Ignore invalid stable configuration: it must not take down a site web.config configures.
+  if (ctx.stable_config != nullptr && snippet != nullptr && snippet->error_code != 0 &&
+      snippet->error_code != no_rum_config_error) {
+    const auto drop_stable_config_snippet = [&] {
+      logger.error(
+          std::format("Ignoring stable configuration for this path: {}", snippet->error_message));
+      count_invalid(std::format("error_code:{}", snippet->error_code));
+      snippet_cleanup(snippet);
+    };
     if (!has_web_config_values(config)) {
+      drop_stable_config_snippet();
       clear_module_context(ctx);
       return;
     }
-    snippet = make_web_config_snippet(config, logger);
+    Snippet* web_config_snippet = make_web_config_snippet(config, logger);
+    if (web_config_snippet != nullptr && web_config_snippet->error_code == 0) {
+      drop_stable_config_snippet();
+      snippet = web_config_snippet;
+    } else {
+      // web.config is invalid itself: the merged error is reported below.
+      snippet_cleanup(web_config_snippet);
+    }
   }
 
   // On failure, preserve the existing snippet/tags. Operators prefer continued injection with the

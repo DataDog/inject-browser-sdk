@@ -2885,14 +2885,20 @@ constexpr const char* k_stable_credentials =
     "  DD_RUM_SERVICE: stable-service\n"
     "  DD_RUM_ENVIRONMENT: stable-env\n";
 
-// The page the module serves for `app`: injected when the app has a snippet.
-static std::string servedPage(const RegisteredModule& mod, MockAppWithContext& app) {
+// The stable credentials plus one `KEY: value` line.
+static std::string stable_with(const char* line) {
+  return std::string(k_stable_credentials) + "  " + line + "\n";
+}
+
+// The page the module serves for `app` at `path`: injected when the path has a snippet.
+static std::string servedPage(const RegisteredModule& mod, MockAppWithContext& app,
+                              LPCWSTR path = L"MACHINE/WEBROOT/APPHOST/Default Web Site") {
   CHttpModule* httpMod = nullptr;
   EXPECT_EQ(mod.factory->GetHttpModule(&httpMod, nullptr), S_OK);
 
   MockHttpContext httpCtx;
   MockHttpResponse httpResp;
-  MockMetadataInfo metadata(L"MACHINE/WEBROOT/APPHOST/Default Web Site");
+  MockMetadataInfo metadata(path);
   PreparedResponse pr;
   setupHtmlResponse(httpCtx, httpResp, &app, &metadata, pr,
                     "<html><head></head><body>Hello</body></html>");
@@ -2914,12 +2920,9 @@ TEST(StableConfiguration, WebConfigAndStableConfigurationCombine) {
     int version;       // The web.config `version` attribute, 0 when unset.
     // Substrings of the served page. Empty: the page is not injected.
     std::vector<std::string> expected;
+    bool enabled = true;  // The web.config `enabled` attribute, when `options` is false.
   };
   const std::string invalid_yaml = "apm_configuration_default: [unclosed\n";
-  const auto stable_with = [](const char* line) {
-    return std::string(k_stable_credentials) + "  " + line + "\n";
-  };
-
   // clang-format off
   const std::vector<TestCase> cases = {
       {"stable configuration alone", k_stable_credentials, false, 0,
@@ -2927,6 +2930,7 @@ TEST(StableConfiguration, WebConfigAndStableConfigurationCombine) {
       {"web.config options win, stable configuration fills the gaps", k_stable_credentials, true, 0,
        {"test-app-id", "test-service", "stable-env"}},
       {"stable opt-out wins over enabled", stable_with("DD_RUM_ENABLED: false"), true, 0, {}},
+      {"stable opt-out alone", stable_with("DD_RUM_ENABLED: false"), false, 0, {}},
       {"stable version when web.config has none", stable_with("DD_RUM_MAJOR_VERSION: 5"), false, 0,
        {"/v5/"}},
       {"web.config version wins", stable_with("DD_RUM_MAJOR_VERSION: 5"), false, 6,
@@ -2936,6 +2940,14 @@ TEST(StableConfiguration, WebConfigAndStableConfigurationCombine) {
       {"invalid stable configuration falls back to web.config", invalid_yaml, true, 0,
        {"test-app-id", "/v6/"}},
       {"invalid stable configuration without web.config", invalid_yaml, false, 0, {}},
+      {"invalid stable configuration with only a web.config version", invalid_yaml, false, 6, {}},
+      {"invalid stable value falls back to web.config", stable_with("DD_RUM_MAJOR_VERSION: abc"),
+       true, 0, {"test-app-id", "/v6/"}},
+      {"invalid stable value without web.config", stable_with("DD_RUM_MAJOR_VERSION: abc"), false,
+       0, {}},
+      {"stable configuration file without settings", "# no settings\n", false, 0, {}},
+      {"web.config enabled=false wins over stable configuration", k_stable_credentials, false, 0,
+       {}, false},
       {"no configuration at all", "", false, 0, {}},
   };
   // clang-format on
@@ -2950,7 +2962,7 @@ TEST(StableConfiguration, WebConfigAndStableConfigurationCombine) {
     if (test_case.options) {
       rumConfig.emplace();
     } else {
-      rumConfig.emplace(true, std::vector<std::pair<LPCWSTR, LPCWSTR>>{});
+      rumConfig.emplace(test_case.enabled, std::vector<std::pair<LPCWSTR, LPCWSTR>>{});
     }
     rumConfig->SetVersion(test_case.version);
     MockAdminManager adminManager(&*rumConfig);
@@ -2979,10 +2991,11 @@ TEST(StableConfiguration, WebConfigAndStableConfigurationCombine) {
   }
 }
 
-// The application id tag comes from stable configuration when web.config does not set it.
-TEST(StableConfiguration, ApplicationIdTagFromStableConfiguration) {
+// The tags come from stable configuration when web.config does not set them.
+TEST(StableConfiguration, TagsFromStableConfiguration) {
   if (StableConfigFile::exists()) GTEST_SKIP() << "a stable configuration file already exists";
-  StableConfigFile stable(k_stable_credentials);
+  StableConfigFile stable(std::string(k_stable_credentials) +
+                          "  DD_RUM_REMOTE_CONFIGURATION_ID: stable-remote-config\n");
 
   MockRumConfigElement rumConfig(true, {});
   rumConfig.SetVersion(0);
@@ -2999,8 +3012,163 @@ TEST(StableConfiguration, ApplicationIdTagFromStableConfiguration) {
       static_cast<ModuleContext*>(app.GetModuleContextContainer()->GetModuleContext(nullptr));
   ASSERT_NE(ctx, nullptr);
   EXPECT_EQ(ctx->application_id_tag, "application_id:stable-app-id");
-  EXPECT_EQ(ctx->remote_config_tag, "remote_config_used:false");
+  EXPECT_EQ(ctx->remote_config_tag, "remote_config_used:true");
 
   mod.factory->Terminate();
   mod.global->Terminate();
+}
+
+// Each invalid configuration is counted once. Missing configuration is not counted.
+TEST(StableConfiguration, ConfigInvalidCounts) {
+  if (StableConfigFile::exists()) GTEST_SKIP() << "a stable configuration file already exists";
+
+  using Options = std::vector<std::pair<LPCWSTR, LPCWSTR>>;
+  const Options valid{{L"applicationId", L"test-app-id"},
+                      {L"clientToken", L"test-client-token"},
+                      {L"site", L"datadoghq.com"}};
+  const Options invalid{{L"applicationId", L"test-app-id"},
+                        {L"clientToken", L"test-client-token"},
+                        {L"site", L"not-a-datadog-site"}};
+
+  struct TestCase {
+    std::string name;
+    std::optional<std::string> yaml;  // Null: no stable configuration file.
+    Options options;
+    size_t expected_count;
+    bool injected;
+  };
+  // clang-format off
+  const std::vector<TestCase> cases = {
+      {"invalid web.config", std::nullopt, invalid, 1, false},
+      {"invalid web.config with stable credentials", k_stable_credentials, invalid, 1, false},
+      {"invalid web.config with stable opt-out", stable_with("DD_RUM_ENABLED: false"), invalid, 0,
+       false},
+      {"invalid stable value with valid web.config", stable_with("DD_RUM_MAJOR_VERSION: abc"),
+       valid, 1, true},
+      {"invalid stable opt-out with valid web.config", stable_with("DD_RUM_ENABLED: maybe"), valid,
+       1, true},
+      {"no configuration at all", std::nullopt, {}, 0, false},
+      {"stable configuration file without settings", "# no settings\n", {}, 0, false},
+      // The shared library reports an empty file as invalid, unlike a file without RUM settings.
+      {"empty stable configuration file", std::string(), {}, 1, false},
+  };
+  // clang-format on
+
+  for (const auto& test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+
+    std::optional<StableConfigFile> stable;
+    if (test_case.yaml) stable.emplace(*test_case.yaml);
+
+    MockRumConfigElement rumConfig(true, test_case.options);
+    rumConfig.SetVersion(0);
+    MockAdminManager adminManager(&rumConfig);
+    MockServer mockServer;
+    EXPECT_CALL(mockServer, GetAdminManager()).WillRepeatedly(Return(&adminManager));
+
+    const auto mod = registerModule(mockServer);
+    MockAppWithContext app;
+    MockAppStartProvider appStart(app);
+    telemetry_spy::reset();
+    ASSERT_EQ(mod.global->OnGlobalApplicationStart(&appStart), GL_NOTIFICATION_CONTINUE);
+
+    auto* ctx =
+        static_cast<ModuleContext*>(app.GetModuleContextContainer()->GetModuleContext(nullptr));
+    ASSERT_NE(ctx, nullptr);
+    EXPECT_EQ(ctx->snippet != nullptr, test_case.injected);
+    EXPECT_EQ(telemetry_spy::take_config_invalid_count(), test_case.expected_count);
+
+    mod.factory->Terminate();
+    mod.global->Terminate();
+  }
+}
+
+// A location without web.config values uses stable configuration.
+TEST(StableConfiguration, PerLocationContextUsesStableConfiguration) {
+  if (StableConfigFile::exists()) GTEST_SKIP() << "a stable configuration file already exists";
+  StableConfigFile stable(k_stable_credentials);
+
+  MockRumConfigElement site;
+  site.SetVersion(0);
+  MockRumConfigElement blog(true, {});
+  blog.SetVersion(0);
+  std::map<std::wstring, MockRumConfigElement*> configs;
+  configs[L"MACHINE/WEBROOT/APPHOST/Default Web Site"] = &site;
+  configs[L"MACHINE/WEBROOT/APPHOST/Default Web Site/blog"] = &blog;
+  MockAdminManager adminManager(configs);
+  MockServer mockServer;
+  EXPECT_CALL(mockServer, GetAdminManager()).WillRepeatedly(Return(&adminManager));
+
+  const auto mod = registerModule(mockServer);
+  MockAppWithContext app(L"MACHINE/WEBROOT/APPHOST/Default Web Site");
+  MockAppStartProvider appStart(app);
+  ASSERT_EQ(mod.global->OnGlobalApplicationStart(&appStart), GL_NOTIFICATION_CONTINUE);
+
+  EXPECT_NE(servedPage(mod, app).find("test-app-id"), std::string::npos);
+  const std::string blog_page =
+      servedPage(mod, app, L"MACHINE/WEBROOT/APPHOST/Default Web Site/blog");
+  EXPECT_NE(blog_page.find("stable-app-id"), std::string::npos);
+
+  mod.factory->Terminate();
+  mod.global->Terminate();
+}
+
+// A configuration change rebuilds the snippet with the same rules as at start.
+TEST(StableConfiguration, ConfigurationChange) {
+  if (StableConfigFile::exists()) GTEST_SKIP() << "a stable configuration file already exists";
+
+  struct TestCase {
+    std::string name;
+    std::optional<std::string> yaml;  // Null: no stable configuration file.
+    std::vector<std::pair<LPCWSTR, LPCWSTR>> new_options;
+    bool keeps_snippet;  // Otherwise the snippet is cleared.
+  };
+  const std::vector<TestCase> cases = {
+      {"options removed without stable configuration", std::nullopt, {}, false},
+      {"invalid web.config with stable configuration",
+       k_stable_credentials,
+       {{L"applicationId", L"test-app-id"},
+        {L"clientToken", L"test-client-token"},
+        {L"site", L"not-a-datadog-site"}},
+       true},
+  };
+
+  for (const auto& test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+
+    std::optional<StableConfigFile> stable;
+    if (test_case.yaml) stable.emplace(*test_case.yaml);
+
+    MockRumConfigElement valid;
+    valid.SetVersion(0);
+    MockAdminManager adminManager(&valid);
+    MockServer mockServer;
+    EXPECT_CALL(mockServer, GetAdminManager()).WillRepeatedly(Return(&adminManager));
+
+    const auto mod = registerModule(mockServer);
+    MockAppWithContext app(L"MACHINE/WEBROOT/APPHOST/Default Web Site");
+    MockAppStartProvider appStart(app);
+    ASSERT_EQ(mod.global->OnGlobalApplicationStart(&appStart), GL_NOTIFICATION_CONTINUE);
+
+    auto* ctx =
+        static_cast<ModuleContext*>(app.GetModuleContextContainer()->GetModuleContext(nullptr));
+    ASSERT_NE(ctx, nullptr);
+    ASSERT_NE(ctx->snippet, nullptr);
+    auto* original_snippet = ctx->snippet;
+
+    MockRumConfigElement changed(true, test_case.new_options);
+    changed.SetVersion(0);
+    adminManager.SetConfig(&changed);
+    MockConfigChangeProvider configChange(L"MACHINE/WEBROOT/APPHOST/Default Web Site");
+    mod.global->OnGlobalConfigurationChange(&configChange);
+
+    if (test_case.keeps_snippet) {
+      EXPECT_EQ(ctx->snippet, original_snippet);
+    } else {
+      EXPECT_EQ(ctx->snippet, nullptr);
+    }
+
+    mod.factory->Terminate();
+    mod.global->Terminate();
+  }
 }

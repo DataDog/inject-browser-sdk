@@ -214,11 +214,11 @@ constexpr uint64_t k_file_read_limit = uint64_t{1024} * 1024;
 // Fills `into` with the bytes at `offset` of `file`. IIS may have opened the file for
 // overlapped I/O and bound it to its completion port: the read gives its own offset, so it leaves
 // the file as IIS uses it, and an event whose low bit is set, so that its completion is not queued
-// to that port.
-bool read_file_at(HANDLE file, uint64_t offset, std::span<uint8_t> into) {
+// to that port. Returns the Windows error, or ERROR_SUCCESS.
+DWORD read_at(HANDLE file, uint64_t offset, std::span<uint8_t> into) {
   HANDLE const event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   if (event == nullptr) {
-    return false;
+    return GetLastError();
   }
   const auto close_event = defer([&] { CloseHandle(event); });
   OVERLAPPED overlapped{};
@@ -228,13 +228,34 @@ bool read_file_at(HANDLE file, uint64_t offset, std::span<uint8_t> into) {
   DWORD read = 0;
   const auto length = static_cast<DWORD>(into.size());
   if (ReadFile(file, into.data(), length, &read, &overlapped) == FALSE) {
-    if (GetLastError() != ERROR_IO_PENDING ||
-        WaitForSingleObject(event, INFINITE) != WAIT_OBJECT_0 ||
+    const DWORD error = GetLastError();
+    if (error != ERROR_IO_PENDING) {
+      return error;
+    }
+    if (WaitForSingleObject(event, INFINITE) != WAIT_OBJECT_0 ||
         GetOverlappedResult(file, &overlapped, &read, FALSE) == FALSE) {
-      return false;
+      return GetLastError();
     }
   }
-  return read == length;
+  return read == length ? ERROR_SUCCESS : ERROR_HANDLE_EOF;
+}
+
+// Like read_at, but retries through a buffered handle of its own when IIS's handle refuses the
+// read. IIS opens a file unbuffered when it does not serve it from its cache, as on the first
+// request for it: such a handle only reads whole sectors into aligned memory, and fails any other
+// read with ERROR_INVALID_PARAMETER. Reopening checks access again, so it is done only when needed.
+DWORD read_file_at(HANDLE file, uint64_t offset, std::span<uint8_t> into) {
+  const DWORD error = read_at(file, offset, into);
+  if (error != ERROR_INVALID_PARAMETER) {
+    return error;
+  }
+  HANDLE const buffered =
+      ReOpenFile(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
+  if (buffered == INVALID_HANDLE_VALUE) {
+    return GetLastError();
+  }
+  const auto close_buffered = defer([&] { CloseHandle(buffered); });
+  return read_at(buffered, offset, into);
 }
 
 // Has the response hold the start of the file chunk at `index` in memory, where the injector can
@@ -243,7 +264,7 @@ bool read_file_at(HANDLE file, uint64_t offset, std::span<uint8_t> into) {
 // what this read takes. Returns false, the response left as it was, for a file that cannot be read,
 // or once k_file_read_limit bytes were.
 bool read_file_chunk(IHttpContext& http_context, IHttpResponse& http_response,
-                     HTTP_RESPONSE& response, int index, uint64_t& read_so_far) {
+                     HTTP_RESPONSE& response, int index, uint64_t& read_so_far, Logger& logger) {
   const HTTP_DATA_CHUNK file = response.pEntityChunks[index];
   const HANDLE handle = file.FromFileHandle.FileHandle;
   const uint64_t offset = file.FromFileHandle.ByteRange.StartingOffset.QuadPart;
@@ -263,7 +284,13 @@ bool read_file_chunk(IHttpContext& http_context, IHttpResponse& http_response,
   }
   auto* bytes =
       static_cast<uint8_t*>(http_context.AllocateRequestMemory(static_cast<DWORD>(length)));
-  if (bytes == nullptr || !read_file_at(handle, offset, {bytes, static_cast<size_t>(length)})) {
+  if (bytes == nullptr) {
+    return false;
+  }
+  if (const DWORD error = read_file_at(handle, offset, {bytes, static_cast<size_t>(length)});
+      error != ERROR_SUCCESS) {
+    logger.error("Error reading the static file: " +
+                 std::system_category().message(static_cast<int>(error)));
     return false;
   }
 
@@ -311,7 +338,8 @@ bool read_file_chunk(IHttpContext& http_context, IHttpResponse& http_response,
 std::variant<Injection, NotInjected> write_response(IHttpContext& http_context,
                                                     IHttpResponse& http_response,
                                                     Injector& injector, HTTP_RESPONSE& response,
-                                                    bool more_data, bool read_files) {
+                                                    bool more_data, bool read_files,
+                                                    Logger& logger) {
   uint64_t file_read = 0;
   // Reading a file chunk rewrites the chunk list: the count is read on every turn.
   for (int i = 0; i < response.EntityChunkCount; i++) {
@@ -327,7 +355,7 @@ std::variant<Injection, NotInjected> write_response(IHttpContext& http_context,
       if (file_read >= k_file_read_limit) {
         return k_no_injection_point;
       }
-      if (!read_file_chunk(http_context, http_response, response, i, file_read)) {
+      if (!read_file_chunk(http_context, http_response, response, i, file_read, logger)) {
         return k_internal_error;
       }
     }
@@ -879,7 +907,7 @@ HttpModule::PerformInjection(IHttpContext& pHttpContext, IHttpResponse& pHttpRes
   }
 
   const auto written = write_response(pHttpContext, pHttpResponse, *injector, *pResponseStruct,
-                                      send.more_data, ctx.inject_static_files);
+                                      send.more_data, ctx.inject_static_files, logger);
   if (const auto* injection = std::get_if<Injection>(&written)) {
     if (const char* error = apply_injection(pHttpContext, pHttpResponse, *pResponseStruct,
                                             *injection, *injector, send.headers_gone, logger)) {

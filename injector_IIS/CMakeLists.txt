@@ -124,15 +124,24 @@ target_sources(iis_injector-objects
     ${CMAKE_BINARY_DIR}/generated/version.cpp
 )
 
-find_program(MC mc)
+# windmc (binutils-mingw-w64) stands in for mc when cross-compiling.
+find_program(MC NAMES mc x86_64-w64-mingw32-windmc)
 
-if (MC STREQUAL "MC-NOTFOUND")
+if (NOT MC)
   message(WARNING "mc not found. Can't compile the message text")
 else ()
+  # The header goes to the build tree: the code uses the one in src.
   add_custom_command(
     OUTPUT ${CMAKE_BINARY_DIR}/generated/event_provider.rc
-    COMMAND mc -h ${CMAKE_CURRENT_SOURCE_DIR}/src -r ${CMAKE_BINARY_DIR}/generated ${CMAKE_CURRENT_SOURCE_DIR}/src/event_provider.mc
+    COMMAND ${MC} -h ${CMAKE_BINARY_DIR}/generated -r ${CMAKE_BINARY_DIR}/generated ${CMAKE_CURRENT_SOURCE_DIR}/src/event_provider.mc
+    BYPRODUCTS ${CMAKE_BINARY_DIR}/generated/MSG00409.bin
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/event_provider.mc
     COMMENT "Compiling message text"
+  )
+
+  # llvm-rc does not know the MESSAGETABLE keyword that windmc writes. 11 is RT_MESSAGETABLE.
+  set_source_files_properties(${CMAKE_BINARY_DIR}/generated/event_provider.rc
+    PROPERTIES COMPILE_DEFINITIONS MESSAGETABLE=11
   )
 
   target_sources(iis_injector-objects

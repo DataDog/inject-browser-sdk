@@ -30,6 +30,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Check version contract
         run: python3 -m unittest discover -s injector_IIS/test/version_tests
+      - name: Install windmc
+        run: apt-get update && apt-get install -y --no-install-recommends binutils-mingw-w64-x86-64
       - name: Build
         working-directory: injector_IIS
         run: |

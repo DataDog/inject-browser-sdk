@@ -285,8 +285,10 @@ check_branch_publish_denied:
         *) echo "expected the untrusted-jobs role on a branch" >&2; exit 1 ;;
       esac
       key="iis/ci-canary/branch-write-must-be-denied"
+      # The AWS CLI rejects --body /dev/null: it must be a regular file.
+      : > empty-body
       if ci-identities-ci-job-client assume-role -- aws --region us-east-1 s3api put-object \
-        --bucket rum-auto-instrumentation --key "$key" --body /dev/null 2> err.txt; then
+        --bucket rum-auto-instrumentation --key "$key" --body empty-body 2> err.txt; then
         echo "branch job could write s3://rum-auto-instrumentation/$key" >&2
         exit 1
       fi

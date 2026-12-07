@@ -197,8 +197,8 @@ try {
     # Rendering an event keeps the message file open in this process until it exits.
     # The DLL lock checks below then fail if the message file is the package DLL.
     Write-Host "== Render a RUM event"
-    $event = Get-WinEvent -FilterHashtable @{LogName = "Application"; ProviderName = "Datadog-RUM-Instrumentation"} -MaxEvents 1
-    Assert ($event.Message) "RUM event text renders: $($event.Message)"
+    $rumEvent = Get-WinEvent -FilterHashtable @{LogName = "Application"; ProviderName = "Datadog-RUM-Instrumentation"} -MaxEvents 1
+    Assert ($rumEvent.Message) "RUM event text renders: $($rumEvent.Message)"
 
     Write-Host "== Uninstall twice"
     Assert ((Invoke-Hook "Uninstall-Datadog-RUMModule" $v1) -eq 0) "first uninstall succeeds"

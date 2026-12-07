@@ -91,12 +91,14 @@ which fails the hook and the operation.
 
 Running it with another version directory switches IIS to that version. IIS
 recycles the worker processes when `globalModules` changes, so no step needs
-`iisreset`. On an idle pool, a request sent in the first second after the
-module is registered may get a 500.0 "Module DDRumModule could not be found"
-from the old worker. Later requests are served. The hooks are `postInstall`, `preRemove` (does nothing on upgrade),
+`iisreset`. The hooks are `postInstall`, `preRemove` (does nothing on upgrade),
 `postStartExperiment` (install with the experiment directory) and
 `preStopExperiment` (install with the stable directory). `postPromoteExperiment`
 has nothing to do: the module already points at the experiment directory.
+
+On an idle pool, a request sent in the first seconds after the first install
+may get a 500.0 "Module DDRumModule could not be found" from the old worker.
+Later requests are served.
 
 On upgrade, the installer removes old version directories before it runs the
 new version's `postInstall`. The old DLL is still loaded then, and

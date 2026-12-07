@@ -321,7 +321,7 @@
         <util:EventSource
           Name="Datadog-RUM-Instrumentation"
           Log="Application"
-          EventMessageFile="[PROJECTLOCATION]injector_IIS.dll"
+          EventMessageFile="[WindowsFolder]Microsoft.NET\Framework64\v4.0.30319\EventLogMessages.dll"
           SupportsErrors="yes"
           SupportsInformationals="yes"
           SupportsWarnings="yes"

@@ -7,7 +7,6 @@
  */
 
 #pragma once
-#include "event_provider.h"
 #include "framework.h"
 #include <algorithm>
 #include <datadog/error.h>
@@ -19,6 +18,14 @@
 namespace datadog::rum {
 
 enum class LogLevel { Error = 0, Info = 1, Debug = 2 };
+
+// The event source uses .NET's EventLogMessages.dll as message file. It maps
+// every event ID below 0x10000 to "%1", so IDs carry no severity bits.
+constexpr WORD INJECTOR_CATEGORY = 1;
+constexpr WORD TRACER_CATEGORY = 2;
+constexpr DWORD MSG_GENERIC_INFO = 0x100;
+constexpr DWORD MSG_GENERIC_ERROR = 0x101;
+constexpr DWORD MSG_GENERIC_DEBUG = 0x102;
 
 // Logger using the Event Logging API
 // <https://learn.microsoft.com/en-us/windows/win32/eventlog/event-logging>
@@ -60,7 +67,8 @@ class Logger : public datadog::tracing::Logger {
   virtual void debug(const std::string& message) {
     if (!should_log(LogLevel::Debug)) return;
 
-    report_event(message, EVENTLOG_INFORMATION_TYPE, INJECTOR_CATEGORY, MSG_GENERIC_DEBUG);
+    report_event("debug: " + message, EVENTLOG_INFORMATION_TYPE, INJECTOR_CATEGORY,
+                 MSG_GENERIC_DEBUG);
   }
 
   virtual void error(const std::string& message) {

@@ -282,7 +282,9 @@ function Install-Datadog-RUMModule {
     if (-not (Test-Path $eventSource)) {
         New-Item -Path $eventSource | Out-Null
     }
-    New-ItemProperty -Path $eventSource -Name "EventMessageFile" -PropertyType ExpandString -Value $image -Force | Out-Null
+    # A system file: readers of the event log keep the message file open, so it must not be in the package.
+    New-ItemProperty -Path $eventSource -Name "EventMessageFile" -PropertyType ExpandString `
+        -Value '%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\EventLogMessages.dll' -Force | Out-Null
     New-ItemProperty -Path $eventSource -Name "TypesSupported" -PropertyType DWord -Value 7 -Force | Out-Null
 
     $groups = $config.RootSectionGroup.SectionGroups

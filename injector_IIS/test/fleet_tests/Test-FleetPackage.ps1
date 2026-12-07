@@ -143,7 +143,8 @@ function Assert-Registered($Dir) {
 
     Assert (Test-Path $schema) "schema installed"
     $key = Get-Item $eventSource
-    Assert ($key.GetValue("EventMessageFile") -eq $dll -and $key.GetValueKind("EventMessageFile") -eq "ExpandString") "event source points at $dll"
+    $messageFile = '%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\EventLogMessages.dll'
+    Assert ($key.GetValue("EventMessageFile", $null, "DoNotExpandEnvironmentNames") -eq $messageFile -and $key.GetValueKind("EventMessageFile") -eq "ExpandString") "event source points at $messageFile"
     Assert ($key.GetValue("TypesSupported") -eq 7 -and $key.GetValueKind("TypesSupported") -eq "DWord") "event source TypesSupported is 7"
 }
 
@@ -192,6 +193,12 @@ try {
     Assert-Registered $v1
     Wait-Loaded 8180 $v1Dll
     Assert (Test-Injected 8180) "FleetRumOn injected by 1.0.0"
+
+    # Rendering an event keeps the message file open in this process until it exits.
+    # The DLL lock checks below then fail if the message file is the package DLL.
+    Write-Host "== Render a RUM event"
+    $event = Get-WinEvent -FilterHashtable @{LogName = "Application"; ProviderName = "Datadog-RUM-Instrumentation"} -MaxEvents 1
+    Assert ($event.Message) "RUM event text renders: $($event.Message)"
 
     Write-Host "== Uninstall twice"
     Assert ((Invoke-Hook "Uninstall-Datadog-RUMModule" $v1) -eq 0) "first uninstall succeeds"

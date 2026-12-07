@@ -124,23 +124,6 @@ target_sources(iis_injector-objects
     ${CMAKE_BINARY_DIR}/generated/version.cpp
 )
 
-find_program(MC mc)
-
-if (MC STREQUAL "MC-NOTFOUND")
-  message(WARNING "mc not found. Can't compile the message text")
-else ()
-  add_custom_command(
-    OUTPUT ${CMAKE_BINARY_DIR}/generated/event_provider.rc
-    COMMAND mc -h ${CMAKE_CURRENT_SOURCE_DIR}/src -r ${CMAKE_BINARY_DIR}/generated ${CMAKE_CURRENT_SOURCE_DIR}/src/event_provider.mc
-    COMMENT "Compiling message text"
-  )
-
-  target_sources(iis_injector-objects
-    PRIVATE
-      ${CMAKE_BINARY_DIR}/generated/event_provider.rc
-  )
-endif()
-
 target_include_directories(iis_injector-objects
   PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src

@@ -80,9 +80,9 @@ which fails the hook and the operation.
 (`injector_IIS_installer/Product.wxs`):
 
 1. Copies `schema/RUM_schema.xml` to `%SystemRoot%\System32\inetsrv\config\schema`.
-2. Creates the `Datadog-RUM-Instrumentation` event source, pointing at .NET's
-   `EventLogMessages.dll`. Processes that read the event log keep the message
-   file open, so it cannot be a file of the package.
+2. Creates the `Datadog-RUM-Instrumentation` event source, pointing at
+   `%SystemRoot%\System32\eventcreate.exe`. Processes that read the event log
+   keep the message file open, so it cannot be a file of the package.
 3. In one commit to `applicationHost.config`: declares `system.webServer/datadogRum`
    (`overrideModeDefault="Allow"`) and `system.applicationHost/datadogRumServer`
    (`AppHostOnly`, `Deny`), and registers `DDRumModule` with

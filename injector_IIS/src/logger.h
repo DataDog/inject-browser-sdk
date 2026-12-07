@@ -19,8 +19,8 @@ namespace datadog::rum {
 
 enum class LogLevel { Error = 0, Info = 1, Debug = 2 };
 
-// The event source uses .NET's EventLogMessages.dll as message file. It maps
-// every event ID below 0x10000 to "%1", so IDs carry no severity bits.
+// The event source uses Windows' eventcreate.exe as message file. It maps
+// event IDs 1 to 1000 to "%1", so IDs stay in that range, without severity bits.
 constexpr WORD INJECTOR_CATEGORY = 1;
 constexpr WORD TRACER_CATEGORY = 2;
 constexpr DWORD MSG_GENERIC_INFO = 0x100;

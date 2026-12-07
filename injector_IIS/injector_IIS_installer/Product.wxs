@@ -321,7 +321,7 @@
         <util:EventSource
           Name="Datadog-RUM-Instrumentation"
           Log="Application"
-          EventMessageFile="[WindowsFolder]Microsoft.NET\Framework64\v4.0.30319\EventLogMessages.dll"
+          EventMessageFile="[System64Folder]eventcreate.exe"
           SupportsErrors="yes"
           SupportsInformationals="yes"
           SupportsWarnings="yes"

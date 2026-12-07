@@ -143,7 +143,7 @@ function Assert-Registered($Dir) {
 
     Assert (Test-Path $schema) "schema installed"
     $key = Get-Item $eventSource
-    $messageFile = '%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\EventLogMessages.dll'
+    $messageFile = '%SystemRoot%\System32\eventcreate.exe'
     Assert ($key.GetValue("EventMessageFile", $null, "DoNotExpandEnvironmentNames") -eq $messageFile -and $key.GetValueKind("EventMessageFile") -eq "ExpandString") "event source points at $messageFile"
     Assert ($key.GetValue("TypesSupported") -eq 7 -and $key.GetValueKind("TypesSupported") -eq "DWord") "event source TypesSupported is 7"
 }

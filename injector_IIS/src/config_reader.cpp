@@ -13,6 +13,7 @@
 #include <cassert>
 #include <datadog/telemetry/telemetry.h>
 #include <format>
+#include <optional>
 #include <rapidjson/document.h>
 #include <rapidjson/stringbuffer.h>
 #include <rapidjson/writer.h>
@@ -22,13 +23,22 @@
 namespace datadog::rum {
 namespace {
 
-Snippet* make_snippet(const int version, const std::unordered_map<std::string, std::string>& opts,
-                      Logger& logger) {
+// The SDK reports this when neither web.config nor stable configuration configures RUM.
+constexpr int no_rum_config_error = 10;
+
+// Browser SDK major version when neither web.config nor stable configuration sets one.
+constexpr int default_version = 6;
+
+// `majorVersion` is left out when unset, so stable configuration can set it.
+std::string make_json(const std::optional<int> version,
+                      const std::unordered_map<std::string, std::string>& opts, Logger& logger) {
   rapidjson::Document doc;
   doc.SetObject();
 
   rapidjson::Document::AllocatorType& allocator = doc.GetAllocator();
-  doc.AddMember("majorVersion", version, allocator);
+  if (version) {
+    doc.AddMember("majorVersion", *version, allocator);
+  }
 
   rapidjson::Value rum(rapidjson::kObjectType);
   for (const auto& [key, value] : opts) {
@@ -79,7 +89,40 @@ Snippet* make_snippet(const int version, const std::unordered_map<std::string, s
   rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
   doc.Accept(writer);
 
-  return snippet_create_from_json(buffer.GetString());
+  return buffer.GetString();
+}
+
+Snippet* make_web_config_snippet(const RumConfig& config, Logger& logger) {
+  return snippet_create_from_json(
+      make_json(config.version.value_or(default_version), config.sdk_options, logger).c_str());
+}
+
+bool has_web_config_values(const RumConfig& config) {
+  return config.version || !config.sdk_options.empty();
+}
+
+// web.config values win over stable configuration. Without any, stable configuration is used
+// alone, so the SDK can tell that nothing configures RUM.
+Snippet* make_snippet(const RumConfig& config, const StableConfig* stable, Logger& logger) {
+  if (stable == nullptr) {
+    return make_web_config_snippet(config, logger);
+  }
+  if (!has_web_config_values(config)) {
+    return stable_config_snippet_create(stable, nullptr);
+  }
+  return stable_config_snippet_create(
+      stable, make_json(config.version, config.sdk_options, logger).c_str());
+}
+
+void clear_module_context(ModuleContext& ctx) {
+  if (ctx.snippet != nullptr) {
+    snippet_cleanup(ctx.snippet);
+    ctx.snippet = nullptr;
+  }
+  ctx.application_id_tag.clear();
+  ctx.remote_config_tag.clear();
+  ctx.injection_strategy = InjectionStrategy::HeadCloseTag;
+  ctx.inject_static_files = true;
 }
 
 IAppHostProperty* get_property(IAppHostElement& xmlElement, std::wstring_view name) {
@@ -255,21 +298,21 @@ ReadConfResult read_conf(const IHttpServer& server, PCWSTR cfg_path, Logger& log
     return ReadConfResult::absent();
   }
 
-  int cfg_version = 6;
+  // The schema default, 0, means unset.
+  std::optional<int> cfg_version;
   auto* version_prop = get_property(*cfg_root_elem, L"version");
   if (version_prop != nullptr) {
     const auto defer_version_prop = defer([&] { version_prop->Release(); });
     auto version_val = get_property_value(*version_prop);
     const auto defer_version_val = defer([&] { VariantClear(&version_val); });
-    if (version_val.vt == VT_I4) {
-      cfg_version = version_val.lVal;
-    } else if (version_val.vt == VT_I2) {
-      cfg_version = version_val.iVal;
+    if (version_val.vt == VT_I4 || version_val.vt == VT_I2) {
+      int const raw = (version_val.vt == VT_I4) ? version_val.lVal : version_val.iVal;
+      if (raw != 0) {
+        cfg_version = raw;
+      }
     } else if (version_val.vt != VT_EMPTY) {
-      logger.info(
-          std::format("Unexpected version type (vt={}), "
-                      "using default version {}",
-                      version_val.vt, cfg_version));
+      logger.info(std::format("Unexpected version type (vt={}), leaving the version unset",
+                              version_val.vt));
     }
   }
 
@@ -374,14 +417,7 @@ void update_module_context(ModuleContext& ctx, const IHttpServer& server, PCWSTR
     return;
   }
   if (result.status == ReadConfStatus::Absent) {
-    if (ctx.snippet != nullptr) {
-      snippet_cleanup(ctx.snippet);
-      ctx.snippet = nullptr;
-    }
-    ctx.application_id_tag.clear();
-    ctx.remote_config_tag.clear();
-    ctx.injection_strategy = InjectionStrategy::HeadCloseTag;
-    ctx.inject_static_files = true;
+    clear_module_context(ctx);
     return;
   }
 
@@ -391,26 +427,65 @@ void update_module_context(ModuleContext& ctx, const IHttpServer& server, PCWSTR
     return;
   }
   auto& config = *result.config;
-  Snippet* snippet = make_snippet(config.version, config.sdk_options, logger);
 
-  // On make_snippet failure, preserve the existing snippet/tags. Operators
-  // prefer continued injection with the last-known-good config over going
-  // dark on a broken deploy; the next valid reload replaces it.
-  const auto report_invalid = [&](std::string error_tag, const std::string& message) {
-    logger.error(message + "; keeping previous config");
+  const auto count_invalid = [&](std::string error_tag) {
     datadog::telemetry::counter::increment(
         telemetry::config_invalid,
         telemetry::build_tags(std::move(error_tag), ctx.application_id_tag, ctx.remote_config_tag));
+  };
+
+  Snippet* snippet = make_snippet(config, ctx.stable_config, logger);
+  // Ignore invalid stable configuration: it must not take down a site web.config configures.
+  if (ctx.stable_config != nullptr && snippet != nullptr && snippet->error_code != 0 &&
+      snippet->error_code != no_rum_config_error) {
+    const auto drop_stable_config_snippet = [&] {
+      logger.error(
+          std::format("Ignoring stable configuration for this path: {}", snippet->error_message));
+      count_invalid(std::format("error_code:{}", snippet->error_code));
+      snippet_cleanup(snippet);
+    };
+    if (!has_web_config_values(config)) {
+      drop_stable_config_snippet();
+      clear_module_context(ctx);
+      return;
+    }
+    Snippet* web_config_snippet = make_web_config_snippet(config, logger);
+    if (web_config_snippet != nullptr && web_config_snippet->error_code == 0) {
+      drop_stable_config_snippet();
+      snippet = web_config_snippet;
+    } else {
+      // web.config is invalid itself: the merged error is reported below.
+      snippet_cleanup(web_config_snippet);
+    }
+  }
+
+  // On failure, preserve the existing snippet/tags. Operators prefer continued injection with the
+  // last-known-good config over going dark on a broken deploy; the next valid reload replaces it.
+  const auto report_invalid = [&](std::string error_tag, const std::string& message) {
+    logger.error(message + "; keeping previous config");
+    count_invalid(std::move(error_tag));
   };
 
   if (snippet == nullptr) {
     report_invalid("error_code:alloc", "Failed to create RUM snippet");
     return;
   }
+  if (snippet->error_code == no_rum_config_error) {
+    logger.debug("No RUM configuration for this path");
+    snippet_cleanup(snippet);
+    clear_module_context(ctx);
+    return;
+  }
   if (snippet->error_code != 0) {
     report_invalid(std::format("error_code:{}", snippet->error_code),
                    std::format("Failed to create RUM snippet: {}", snippet->error_message));
     snippet_cleanup(snippet);
+    return;
+  }
+  if (snippet->rum_enabled == RUM_ENABLED_FALSE) {
+    logger.info("RUM injection disabled by stable configuration");
+    snippet_cleanup(snippet);
+    clear_module_context(ctx);
     return;
   }
 
@@ -425,13 +500,17 @@ void update_module_context(ModuleContext& ctx, const IHttpServer& server, PCWSTR
   ctx.injection_strategy = config.injection_strategy;
   ctx.inject_static_files = config.inject_static_files;
 
+  // A snippet built from web.config alone does not report the ids: read the options then.
   ctx.application_id_tag.clear();
-  if (const auto appIdIt = config.sdk_options.find("applicationId");
-      appIdIt != config.sdk_options.end()) {
+  if (snippet->application_id != nullptr) {
+    ctx.application_id_tag = std::format("application_id:{}", snippet->application_id);
+  } else if (const auto appIdIt = config.sdk_options.find("applicationId");
+             appIdIt != config.sdk_options.end()) {
     ctx.application_id_tag = std::format("application_id:{}", appIdIt->second);
   }
 
-  auto rcUsed = config.sdk_options.count("remoteConfigurationId") > 0;
+  auto rcUsed = snippet->remote_configuration_id != nullptr ||
+                config.sdk_options.count("remoteConfigurationId") > 0;
   ctx.remote_config_tag = std::format("remote_config_used:{}", rcUsed);
 }
 

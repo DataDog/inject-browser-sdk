@@ -374,9 +374,6 @@ function Uninstall-Datadog-RUMModule {
     }
     Write-Host "Unregistered DDRumModule"
 
-    if (-not $module) {
-        return
-    }
     # Fleet deletes the package directory next. Draining workers still map the DLL.
     $deadline = (Get-Date).AddSeconds(120)
     while (Get-Datadog-RUMLoadedImages | Where-Object { Test-Datadog-RUMModuleFleetOwned -Image $_ -PackagePath $PackagePath }) {

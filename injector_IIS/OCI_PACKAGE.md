@@ -41,7 +41,7 @@ Release references:
 ```
 datadog-apm-library-iis-rum/<version>/
   library/injector_IIS.dll                      the native IIS module
-  installer/RUMTools.ps1                        Migrate-/Uninstall-Datadog-RUMConfiguration
+  installer/RUMTools.ps1                        Fleet hooks, MSI custom actions
   modules/Datadog.RUM/Datadog.RUM.psm1          folder name must equal the module
   modules/Datadog.RUM/Datadog.RUM.psd1            name for Import-Module to work
   schema/RUM_schema.xml                         -> %SystemRoot%\System32\inetsrv\config\schema
@@ -64,137 +64,85 @@ The package is pre-registered in `pkg/fleet/installer/default_packages.go`
 `apmLanguageExplicitlyEnabled`), and is in `ExplicitOnlyApmLibraries`, so `all`
 will not pull it.
 
-## Required agent-side work: the package is currently inert
+## Agent-side hooks
 
-There is **no `packagesHooks` entry** for `datadog-apm-library-iis-rum` in
-`pkg/fleet/installer/packages/packages_windows.go`. Installation is therefore
-extract-only: files land under
-`C:\ProgramData\Datadog\Installer\packages\datadog-apm-library-iis-rum\<version>\`
-with `stable`/`experiment` symlinks, and **nothing runs**. The module is not
-registered with IIS, the schema is not installed, the configuration sections are
-not declared, and the event source does not exist, so the injector does not
-load. Until this is done, the package must be driven by hand after install.
+`installer/RUMTools.ps1` provides the two functions the datadog-agent Fleet hooks
+call. `<dir>` is the concrete version directory, symlink resolved:
 
-Everything below is what the MSI does today (`injector_IIS_installer/Product.wxs`)
-and what the hooks have to replicate.
-
-### 1. Register the hooks
-
-`pkg/fleet/installer/packages/packages_windows.go`:
-
-```go
-packagesHooks = map[string]hooks{
-    ...
-    "datadog-apm-library-iis-rum": apmLibraryIISRumPackage,
-}
+```
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; . '<dir>\installer\RUMTools.ps1'; Install-Datadog-RUMModule -PackagePath '<dir>'"
 ```
 
-New file `pkg/fleet/installer/packages/apm_library_iis_rum_windows.go`, modelled
-on `apm_library_dotnet_windows.go`:
+and the same with `Uninstall-Datadog-RUMModule`. An error exits non-zero,
+which fails the hook and the operation.
 
-```go
-var apmLibraryIISRumPackage = hooks{
-    postInstall:         postInstallAPMLibraryIISRum,
-    preRemove:           preRemoveAPMLibraryIISRum,
-    postStartExperiment: postStartExperimentAPMLibraryIISRum,
-    preStopExperiment:   preStopExperimentAPMLibraryIISRum,
-}
-```
+`Install-Datadog-RUMModule` is idempotent and does what the MSI does
+(`injector_IIS_installer/Product.wxs`):
 
-Resolve the install directory the same way the dotnet package does, so the
-hooks operate on the concrete versioned directory rather than the symlink:
+1. Copies `schema/RUM_schema.xml` to `%SystemRoot%\System32\inetsrv\config\schema`.
+2. Creates the `Datadog-RUM-Instrumentation` event source, pointing at
+   `%SystemRoot%\System32\eventcreate.exe`. Processes that read the event log
+   keep the message file open, so it cannot be a file of the package.
+3. In one commit to `applicationHost.config`: declares `system.webServer/datadogRum`
+   (`overrideModeDefault="Allow"`) and `system.applicationHost/datadogRumServer`
+   (`AppHostOnly`, `Deny`), and registers `DDRumModule` with
+   `preCondition="bitness64"`, the same entries as `appcmd install module`.
+   If `DDRumModule` already points into this package, only its image changes.
 
-```go
-installDir, err := filepath.EvalSymlinks(
-    filepath.Join(paths.PackagesPath, "datadog-apm-library-iis-rum", "stable"))
-```
+Running it with another version directory switches IIS to that version. IIS
+recycles the worker processes when `globalModules` changes, so no step needs
+`iisreset`. The hooks are `postInstall`, `preRemove` (does nothing on upgrade),
+`postStartExperiment` (install with the experiment directory) and
+`preStopExperiment` (install with the stable directory). `postPromoteExperiment`
+has nothing to do: the module already points at the experiment directory.
 
-### 2. What `postInstall` must do
+On an idle pool, a request sent in the first seconds after the first install
+may get a 500.0 "Module DDRumModule could not be found" from the old worker.
+Later requests are served.
 
-In this order. The schema and the section declarations must exist before the
-module loads, or `GetAdminSection` fails for every site:
+On upgrade, the installer removes old version directories before it runs the
+new version's `postInstall`. The old DLL is still loaded then, and
+`applicationHost.config` still points at it. So an agent `AsyncPreRemoveHook`
+keeps a version directory while `applicationHost.config` references its DLL,
+and a later cleanup deletes it.
 
-1. **Install the schema.** Copy `schema/RUM_schema.xml` to
-   `%SystemRoot%\System32\inetsrv\config\schema\RUM_schema.xml`.
+`Uninstall-Datadog-RUMModule` unregisters `DDRumModule`, removes the
+`datadogRumServer` element and the event source. The installer deletes the
+package directory right after, so it then waits, up to 120 seconds, until no
+worker process loads the DLL. On timeout it warns and succeeds: the delete
+then fails, and running the remove again finishes it. It keeps:
 
-2. **Declare both configuration sections** in
-   `%SystemRoot%\System32\inetsrv\config\applicationHost.config`, idempotently
-   (the MSI uses `util:XmlConfig` with a `VerifyPath`, so re-running is a no-op):
+- the schema and both section declarations. Without them, IIS returns 500.19
+  for every site that still has a `datadogRum` section.
+- the `datadogRum` section of each site. Unlike the MSI, which strips it, this
+  keeps the customer configuration for a later reinstall. It does nothing once
+  the module is gone.
 
-   - `configSections/sectionGroup[@name='system.webServer']` gains
-     `<section name="datadogRum" overrideModeDefault="Allow" />`. `Allow` is
-     required so a site's `web.config` can override it.
-   - `configSections/sectionGroup[@name='system.applicationHost']` gains
-     `<section name="datadogRumServer" overrideModeDefault="Deny" />`
-     (AppHostOnly: this one is not delegatable).
+Both functions do nothing when IIS is not installed (no `appcmd.exe`).
+`Install-Datadog-RUMModule` then warns: reinstall the package after installing
+IIS. If IIS is there but `Microsoft.Web.Administration` does not load, both
+fail.
 
-3. **Register the native module**, pointing at the versioned `library/` path:
+The MSI and the package cannot both own `DDRumModule`. When it is registered
+from outside the package root (`datadog-apm-library-iis-rum\`), install fails
+and asks to uninstall the MSI first, which also removes the RUM configuration of
+every site. Uninstall then changes nothing.
 
-   ```
-   %SystemRoot%\System32\inetsrv\appcmd.exe install module ^
-       /name:DDRumModule ^
-       /image:"<installDir>\library\injector_IIS.dll" ^
-       /precondition:bitness64
-   ```
+`test/fleet_tests/Test-FleetPackage.ps1` tests the PowerShell side in the GitHub
+`iis` workflow. The agent hooks are tested in datadog-agent.
 
-   `/precondition:bitness64` matters: without it IIS tries to load the 64-bit DLL
-   into 32-bit worker processes.
-
-4. **Create the event source** so the module's logs are readable. The MSI's
-   `util:EventSource` writes registry values under
-   `HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Application\Datadog-RUM-Instrumentation`:
-   `EventMessageFile` = the DLL path, and `TypesSupported` = 7
-   (`EVENTLOG_ERROR_TYPE | WARNING | INFORMATION`). The module registers this
-   source name in `Logger`'s constructor (`src/logger.h`); without the registry
-   entry every event is logged with unresolved message text.
-
-Note on `EventMessageFile`: it must point at a DLL path that survives. Pointing
-it at the versioned directory means it dangles after an upgrade removes that
-version; pointing it at the `stable` symlink means it resolves to whatever is
-current. The symlink is likely the better choice (not tested yet).
-
-### 3. What `preRemove` must do
-
-Reverse of the above, tolerating each step already being undone:
-
-1. `appcmd uninstall module DDRumModule`.
-2. Remove the two `configSections` entries.
-3. Remove the event-source registry key.
-4. **Keep** `RUM_schema.xml`. Removing it while any site still has a
-   `<datadogRum>` section makes `applicationHost.config` unparseable and takes
-   IIS down. This repo already fixed exactly that bug for the MSI path (commit
-   `1370539`, "keep IIS schemas across uninstall").
-5. Optionally run `installer/RUMTools.ps1 Uninstall-Datadog-RUMConfiguration` to
-   strip per-site sections, as the MSI's `RemoveRUMConfig` custom action does.
-
-### 4. Experiment hooks
-
-`postStartExperiment` re-registers the module against the `experiment` symlink;
-`preStopExperiment` re-registers it against `stable`. Both need an app-pool
-recycle or `iisreset` to take effect, since IIS loads the DLL once per worker
-process.
-
-### 5. Other agent-side gaps
+### Other agent-side gaps
 
 - **No `apmPackageDefaultVersions` pin** for `iis-rum`, so an opted-in customer
   without an explicit version gets `latest`.
-- **No e2e coverage** of the fleet install path.
+- The hooks need an `iis` release that contains these functions.
 
-### 6. File permissions on application_monitoring.yaml
+### File permissions on application_monitoring.yaml
 
-This applies once the module reads stable configuration
-([#108](https://github.com/DataDog/inject-browser-sdk/pull/108)), which is not
-on `main` yet.
-
-Pawel verified on a real IIS host that `C:\ProgramData\Datadog\application_monitoring.yaml`
-as laid down by the agent is readable by `ddagentuser`, `SYSTEM` and
-`Administrators`, but **not** by the IIS worker-process identity, which is
-`ApplicationPoolIdentity` by default. The module then logs
-
-    Ignoring unusable stable configuration: Stable config error:
-    failed to read local config file: Access is denied. (os error 5)
-
-and falls back to IIS-only behaviour, so the zero-touch story silently does not
-work. Whichever component ends up owning the install (an agent-side hook, or the
-agent installer when it writes the file) has to grant read access to the worker
-identity.
+The IIS worker process runs as the application pool identity, not as
+`ddagentuser`, so it must be able to read
+`C:\ProgramData\Datadog\application_monitoring.yaml`. Since Agent 7.82
+([datadog-agent#52580](https://github.com/DataDog/datadog-agent/pull/52580)),
+the agent grants Everyone read on this file whenever it writes it. A file
+created by hand needs the same grant, or the module logs `Access is denied` and
+ignores stable configuration.

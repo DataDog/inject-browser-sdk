@@ -9,7 +9,7 @@
 
 use memchr::{memchr, memchr2, memchr3};
 
-use super::super::encoding::{compare_case_insensitive, scan_tag_to_close};
+use super::super::encoding::{compare_case_insensitive, has_encoding_attributes};
 use super::super::fsm::{
     comment_closes_on, next_template_depth, step_cdata_prefix, step_comment, step_markup_decl_open,
     step_raw_text_state, step_tag_position, tag_closes_on, CommentState, Context, MarkupDeclAction,
@@ -204,6 +204,9 @@ pub(super) struct Tokenizer {
     /// Case-sensitive match progress against `b"[CDATA["` after `<!` (`0xFF` once mismatched).
     cdata_matched: u8,
     stop_on_cdata: bool,
+    /// WHATWG encoding prescan mode: ignores raw-text, `<template>`, `<plaintext>`, and `<![CDATA[`
+    /// nesting so `<meta charset>` inside them is still scanned as markup.
+    prescan: bool,
     /// Whether to recognize a leading UTF-8 BOM at offset 0.
     track_bom: bool,
     mark_length: usize,
@@ -233,6 +236,7 @@ impl Tokenizer {
             declaration_open: false,
             cdata_matched: 0xFF,
             stop_on_cdata,
+            prescan: false,
             track_bom,
             mark_length: 0,
             ignore_text: false,
@@ -240,6 +244,13 @@ impl Tokenizer {
             attribute: LowerBuf::new(),
             html_is_amp: false,
         };
+    }
+
+    pub(super) fn prescan() -> Self {
+        let mut tok = Self::new(0, false, false);
+        tok.prescan = true;
+        tok.ignore_text = true;
+        return tok;
     }
 
     #[inline]
@@ -374,9 +385,13 @@ impl Tokenizer {
                 SkipOutcome::Advanced(memchr(b'<', rest).unwrap_or(rest.len()))
             }
             TokenizerState::Data => self.skip_data_whitespace(rest, position),
-            TokenizerState::BogusComment if !self.stop_on_cdata || self.cdata_matched >= 7 => {
+            TokenizerState::BogusComment
+                if (!self.stop_on_cdata && !self.prescan) || self.cdata_matched >= 7 =>
+            {
                 let skipped = memchr(b'>', rest).unwrap_or(rest.len());
-                self.declaration.extend_truncated(&rest[..skipped]);
+                if !self.prescan {
+                    self.declaration.extend_truncated(&rest[..skipped]);
+                }
                 SkipOutcome::Advanced(skipped)
             }
             TokenizerState::Tag {
@@ -386,7 +401,7 @@ impl Tokenizer {
             TokenizerState::Tag {
                 closing,
                 mut position,
-            } if closing || !self.name_is(b"html") || self.template_depth > 0 => {
+            } if self.prescan || closing || !self.name_is(b"html") || self.template_depth > 0 => {
                 let skipped = scan_tag_to_close(rest, &mut position);
                 self.state = TokenizerState::Tag { closing, position };
                 SkipOutcome::Advanced(skipped)
@@ -702,7 +717,7 @@ impl Tokenizer {
         {
             return true;
         }
-        if !closing && self.name_is(b"html") && self.template_depth == 0 {
+        if !self.prescan && !closing && self.name_is(b"html") && self.template_depth == 0 {
             self.read_html_attribute(position, next, byte);
         }
         self.state = TokenizerState::Tag {
@@ -790,6 +805,10 @@ impl Tokenizer {
         if self.dispatch(event, on_event) {
             return true;
         }
+        if self.prescan {
+            self.state = TokenizerState::Data;
+            return false;
+        }
         self.state = match tag {
             TagClass::Template => {
                 self.template_depth = next_template_depth(self.template_depth, true);
@@ -830,8 +849,10 @@ impl Tokenizer {
             }
             MarkupDeclAction::EnterDeclaration => {
                 self.declaration_open = true;
-                self.declaration.extend_truncated(&[byte]);
-                self.cdata_matched = match self.stop_on_cdata {
+                if !self.prescan {
+                    self.declaration.extend_truncated(&[byte]);
+                }
+                self.cdata_matched = match self.stop_on_cdata || self.prescan {
                     true => step_cdata_prefix(0, byte),
                     false => 0xFF,
                 };
@@ -876,10 +897,16 @@ impl Tokenizer {
                 on_event,
             );
         }
-        self.declaration.extend_truncated(&[byte]);
-        if self.stop_on_cdata && self.cdata_matched < 7 {
+        if !self.prescan {
+            self.declaration.extend_truncated(&[byte]);
+        }
+        if (self.stop_on_cdata || self.prescan) && self.cdata_matched < 7 {
             self.cdata_matched = step_cdata_prefix(self.cdata_matched, byte);
             if self.cdata_matched == 7 {
+                if self.prescan {
+                    self.state = TokenizerState::Data;
+                    return false;
+                }
                 return self.dispatch(
                     TokenEvent::Cdata {
                         start: self.markup_start,
@@ -1130,4 +1157,121 @@ pub(super) fn is_whitespace_reference(name: &[u8], terminated: bool) -> bool {
         _ => return false,
     };
     return matches!(number, Some(0x09 | 0x0A | 0x0C | 0x0D | 0x20));
+}
+
+/// Bytes that may change [`TagPosition`] inside a tag name, attribute name, or unquoted attribute
+/// value: whitespace, `/`, `=`, quotes, and `>`.
+const TAG_DELIMITERS: [bool; 256] = {
+    let mut table = [false; 256];
+    let delimiters = *b"\t\n\x0C\r /='\">";
+    let mut i = 0;
+    while i < delimiters.len() {
+        table[delimiters[i] as usize] = true;
+        i += 1;
+    }
+    table
+};
+
+/// Advances through tag bytes in `rest`, updating `position` until either a closing `>` is
+/// reached (returning its index) or `rest` ends (returning `rest.len()`).
+#[inline]
+fn scan_tag_to_close(rest: &[u8], position: &mut TagPosition) -> usize {
+    let mut i = 0;
+    while i < rest.len() {
+        match *position {
+            TagPosition::QuotedDouble => {
+                let Some(rel) = memchr(b'"', &rest[i..]) else {
+                    return rest.len();
+                };
+                *position = TagPosition::BeforeAttributeName;
+                i += rel + 1;
+                continue;
+            }
+            TagPosition::QuotedSingle => {
+                let Some(rel) = memchr(b'\'', &rest[i..]) else {
+                    return rest.len();
+                };
+                *position = TagPosition::BeforeAttributeName;
+                i += rel + 1;
+                continue;
+            }
+            TagPosition::TagName
+            | TagPosition::AttributeName
+            | TagPosition::UnquotedAttributeValue => {
+                while i < rest.len() && !TAG_DELIMITERS[usize::from(rest[i])] {
+                    i += 1;
+                }
+                if i >= rest.len() {
+                    return rest.len();
+                }
+            }
+            _ => {}
+        }
+        let byte = rest[i];
+        if tag_closes_on(*position, byte) {
+            return i;
+        }
+        *position = step_tag_position(*position, byte);
+        i += 1;
+    }
+    return rest.len();
+}
+
+/// Returns whether `content` holds a character encoding declaration according to the browser's
+/// raw-byte encoding prescan, driven by [`Tokenizer::prescan`].
+pub(in super::super) fn contains_encoding_declaration(content: &[u8]) -> bool {
+    if !holds_meta_tag(content) {
+        return false;
+    }
+    let mut found = false;
+    let mut tokenizer = Tokenizer::prescan();
+    tokenizer.feed(content, |_tok, event| {
+        if let TokenEvent::StartTagEnd {
+            start,
+            end,
+            tag: TagClass::Meta,
+            ..
+        } = event
+        {
+            if has_encoding_attributes(&content[start..end]) {
+                found = true;
+                return ScanControl::Break;
+            }
+        }
+        return ScanControl::Continue;
+    });
+    if found {
+        return true;
+    }
+    return matches!(
+        tokenizer.state,
+        TokenizerState::Tag {
+            closing: false,
+            position,
+        } if position != TagPosition::TagName
+    ) && tokenizer.name_is(b"meta")
+        && has_encoding_attributes(&content[tokenizer.markup_start..]);
+}
+
+/// Whether `content` holds `<meta`, in any case, anywhere: cheap branchless necessary condition for
+/// [`contains_encoding_declaration`].
+fn holds_meta_tag(content: &[u8]) -> bool {
+    let Some(positions) = content.len().checked_sub(b"<meta".len() - 1) else {
+        return false;
+    };
+    let view = |shift: usize| return &content[shift..shift + positions];
+    return view(0)
+        .iter()
+        .zip(view(1))
+        .zip(view(2))
+        .zip(view(3))
+        .zip(view(4))
+        .fold(false, |found, ((((&lt, &m), &e), &t), &a)| {
+            return found
+                | ((lt == b'<')
+                    & (m | 0x20 == b'm')
+                    & (e | 0x20 == b'e')
+                    & (t | 0x20 == b't')
+                    & (a | 0x20 == b'a'));
+        });
 }

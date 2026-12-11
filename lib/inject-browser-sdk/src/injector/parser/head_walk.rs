@@ -6,13 +6,14 @@
 
 //! Post-`<head>` meta walk deciding where within the buffered head window the snippet goes.
 
-use super::super::encoding::{contains_encoding_declaration, meta_kind, MetaKind};
+use super::super::encoding::{meta_kind, MetaKind};
 use super::super::fsm::{
     decide_head_walk_end_tag, decide_head_walk_start_tag, HeadWalkAction, TagClass,
 };
 use super::super::{DOCUMENT_CHARSET_SCAN_LIMIT, WALK_LIMIT};
 use super::tokenizer::{
-    is_whitespace_reference, ScanControl, TokenEvent, Tokenizer, TokenizerState,
+    contains_encoding_declaration, is_whitespace_reference, ScanControl, TokenEvent, Tokenizer,
+    TokenizerState,
 };
 
 /// Where [`find_injection_point`] says the snippet goes within the buffered head window.

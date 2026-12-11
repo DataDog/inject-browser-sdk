@@ -7,13 +7,15 @@
 //! Unified streaming HTML head parser for both [`super::InjectionStrategy::HeadCloseTag`] and
 //! [`super::InjectionStrategy::HeadOpenTag`].
 //!
-//! A single `memchr`-accelerated streaming [`tokenizer::Tokenizer`] drives both:
+//! A single `memchr`-accelerated streaming [`tokenizer::Tokenizer`] drives all three passes:
 //! - [`HeadScanner`]: streams across arbitrary chunks with O(1) state to locate `<head>`,
 //!   `</head>`, or where the browser closes the head implicitly, delegating every injection
 //!   decision to the pure FSM gates in [`super::fsm`].
 //! - [`find_injection_point`]: drives the exact same [`tokenizer::Tokenizer`] over the buffered
 //!   head window to place the snippet after protected `<meta>` tags (`charset`, `X-UA-Compatible`,
 //!   `Content-Security-Policy`) without duplicating HTML tokenization logic.
+//! - [`contains_encoding_declaration`]: runs [`tokenizer::Tokenizer`] in WHATWG encoding-prescan
+//!   mode to detect character encoding declarations within the 1024-byte prescan window.
 
 mod head_scanner;
 mod head_walk;
@@ -26,3 +28,4 @@ mod head_walk_tests;
 
 pub(super) use head_scanner::{HeadPoint, HeadScanner};
 pub(super) use head_walk::{find_injection_point, Placement};
+pub(super) use tokenizer::contains_encoding_declaration;

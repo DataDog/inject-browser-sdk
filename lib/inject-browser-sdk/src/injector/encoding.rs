@@ -12,7 +12,7 @@
 
 use alloc::vec::Vec;
 
-use memchr::{memchr, memchr2, memchr3};
+use super::byte_search::{memchr, memchr2, memchr3};
 
 use super::fsm::{
     comment_closes_on, step_comment, step_tag_position, tag_closes_on, CommentState, TagPosition,

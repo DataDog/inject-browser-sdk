@@ -19,6 +19,9 @@ rust-version = "1.91.0"
 # stopgap on a personal branch.
 libdd-library-config = { git = "https://github.com/DataDog/libdatadog", rev = "278117feead185ad0f97863ee19af7e2b99ddfca", default-features = false }
 
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(anneal)'] }
+
 [workspace.lints.clippy]
 implicit_return = "deny"
 needless_return = "allow"

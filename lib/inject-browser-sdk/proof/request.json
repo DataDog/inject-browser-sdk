@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": "../src/injector",
+    "crate_root": "fsm.rs",
+    "crate_name": "html_head_fsm",
+    "source_files": ["fsm.rs"]
+  },
+  "scope": {
+    "kind": "selected_unit",
+    "roots": [
+      "can_inject_at_eof",
+      "check_charset_safety",
+      "comment_closes_on",
+      "decide_end_tag",
+      "decide_head_walk_end_tag",
+      "decide_head_walk_start_tag",
+      "decide_non_whitespace_text",
+      "decide_start_tag_end",
+      "decide_start_tag_name",
+      "next_template_depth",
+      "step_cdata_prefix",
+      "step_comment",
+      "step_markup_decl_open",
+      "step_raw_text_state",
+      "step_tag_position",
+      "tag_closes_on"
+    ]
+  },
+  "proof": {
+    "source_root": ".",
+    "sources": [
+      { "module": "Spec", "path": "Spec.lean", "role": "specification" },
+      { "module": "Proof", "path": "Proof.lean", "role": "proof" }
+    ]
+  }
+}

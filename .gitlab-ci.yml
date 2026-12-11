@@ -1,6 +1,6 @@
 include:
   # Shared advisory LM-CC jobs, images, model, and scoring profile.
-  - remote: https://gitlab-templates.ddbuild.io/dd-repo-tools/llm-cc/ca/21ecb7aa0c42481bd069c77f78a590a2a6849320/llm-cc.yml
+  - remote: https://gitlab-templates.ddbuild.io/dd-repo-tools/llm-cc/ca/9a4cfad1481c5dc7fb994e7187759ea7256a0fb1/llm-cc.yml
   - local: .gitlab/devcontainer.yml
   - local: .adms/go/gitlab.yaml
   - local: .adms/python/gitlab.yaml

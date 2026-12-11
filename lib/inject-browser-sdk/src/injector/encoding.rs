@@ -585,21 +585,49 @@ fn skip_prescan_comment(input: &[u8], start: usize) -> Option<usize> {
     return None;
 }
 
+/// Bytes that may change [`TagPosition`] inside a tag name, attribute name, or unquoted attribute
+/// value: whitespace, `/`, `=`, quotes, and `>`.
+pub(super) const TAG_DELIMITERS: [bool; 256] = {
+    let mut table = [false; 256];
+    let delimiters = *b"\t\n\x0C\r /='\">";
+    let mut i = 0;
+    while i < delimiters.len() {
+        table[delimiters[i] as usize] = true;
+        i += 1;
+    }
+    table
+};
+
 /// Finds the `>` closing the tag whose bytes after `<` are `rest`, using [`tag_closes_on`] and
 /// [`step_tag_position`].
 fn find_prescan_tag_close(rest: &[u8]) -> Option<usize> {
     let mut position = TagPosition::TagName;
     let mut index = usize::from(rest.first() == Some(&b'/'));
     while index < rest.len() {
-        if let Some(quote) = match position {
-            TagPosition::QuotedDouble => Some(b'"'),
-            TagPosition::QuotedSingle => Some(b'\''),
-            _ => None,
-        } {
-            index += memchr(quote, &rest[index..])?;
-            position = TagPosition::BeforeAttributeName;
-            index += 1;
-            continue;
+        match position {
+            TagPosition::QuotedDouble => {
+                index += memchr(b'"', &rest[index..])?;
+                position = TagPosition::BeforeAttributeName;
+                index += 1;
+                continue;
+            }
+            TagPosition::QuotedSingle => {
+                index += memchr(b'\'', &rest[index..])?;
+                position = TagPosition::BeforeAttributeName;
+                index += 1;
+                continue;
+            }
+            TagPosition::TagName
+            | TagPosition::AttributeName
+            | TagPosition::UnquotedAttributeValue => {
+                while index < rest.len() && !TAG_DELIMITERS[usize::from(rest[index])] {
+                    index += 1;
+                }
+                if index >= rest.len() {
+                    return None;
+                }
+            }
+            _ => {}
         }
         let byte = rest[index];
         if tag_closes_on(position, byte) {

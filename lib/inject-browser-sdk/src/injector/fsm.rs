@@ -55,6 +55,7 @@ impl TagPosition {
 /// Whether `byte` closes a tag currently at `position`.
 ///
 /// A `>` inside a quoted attribute value (`"..."` or `'...'`) never closes the tag.
+#[inline(always)]
 pub fn tag_closes_on(position: TagPosition, byte: u8) -> bool {
     if byte != b'>' {
         return false;
@@ -67,6 +68,7 @@ pub fn tag_closes_on(position: TagPosition, byte: u8) -> bool {
 
 /// Advances a tag's tokenizer position on a non-closing `byte` (caller checks [`tag_closes_on`]
 /// first).
+#[inline(always)]
 pub fn step_tag_position(position: TagPosition, byte: u8) -> TagPosition {
     let whitespace =
         byte == b'\t' || byte == b'\n' || byte == b'\x0C' || byte == b'\r' || byte == b' ';
@@ -186,6 +188,7 @@ impl CommentState {
 }
 
 /// Whether `byte` closes a comment currently in `state`.
+#[inline(always)]
 pub fn comment_closes_on(state: CommentState, byte: u8) -> bool {
     if byte != b'>' {
         return false;
@@ -200,6 +203,7 @@ pub fn comment_closes_on(state: CommentState, byte: u8) -> bool {
 }
 
 /// Advances a comment's state on a non-closing `byte` (caller checks [`comment_closes_on`] first).
+#[inline(always)]
 pub fn step_comment(state: CommentState, byte: u8) -> CommentState {
     return match state {
         CommentState::OpenDash2 => {
@@ -839,6 +843,7 @@ impl HeadWalkAction {
 }
 
 /// Policy gate for a start tag during the `HeadOpenTag` head walk (`find_injection_point`).
+#[inline(always)]
 pub fn decide_head_walk_start_tag(
     tag: TagClass,
     is_title: bool,
@@ -872,6 +877,7 @@ pub fn decide_head_walk_start_tag(
 }
 
 /// Returns `true` if an end tag stops the `HeadOpenTag` head walk (`find_injection_point`).
+#[inline(always)]
 pub fn decide_head_walk_end_tag(tag: TagClass, start: u64, limit: u64, leading: bool) -> bool {
     if start >= limit && !leading {
         return true;

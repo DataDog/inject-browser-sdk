@@ -16,6 +16,20 @@ use super::super::fsm::{
     RawTextAction, ScriptState, TagClass, TagPosition,
 };
 
+/// Scanning profile controlling which HTML constructs [`Tokenizer`] tracks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TokenizerMode {
+    /// Streaming head search ([`super::HeadScanner`]): tracks BOM, `<!DOCTYPE html>`, AMP `<html>`
+    /// attributes, and emits `StartTagName` as soon as a start tag's name ends.
+    HeadScan,
+    /// Post-`<head>` meta walk ([`super::find_injection_point`]): stops on `<![CDATA[` and skips
+    /// BOM, doctype, AMP, and `StartTagName` tracking.
+    HeadWalk,
+    /// WHATWG raw-byte encoding prescan ([`contains_encoding_declaration`]): ignores raw-text,
+    /// `<template>`, `<plaintext>`, and `<![CDATA[` nesting.
+    Prescan,
+}
+
 /// Control flow returned by a [`Tokenizer`] event callback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ScanControl {
@@ -203,14 +217,9 @@ pub(super) struct Tokenizer {
     declaration_open: bool,
     /// Case-sensitive match progress against `b"[CDATA["` after `<!` (`0xFF` once mismatched).
     cdata_matched: u8,
-    stop_on_cdata: bool,
-    /// WHATWG encoding prescan mode: ignores raw-text, `<template>`, `<plaintext>`, and `<![CDATA[`
-    /// nesting so `<meta charset>` inside them is still scanned as markup.
-    prescan: bool,
-    /// Whether to recognize a leading UTF-8 BOM at offset 0.
-    track_bom: bool,
+    mode: TokenizerMode,
     mark_length: usize,
-    /// Whether non-whitespace text in `Data` is currently ignored (body recovery mode).
+    /// Whether non-whitespace text in `Data` is currently ignored (body recovery or prescan mode).
     ignore_text: bool,
     /// How many `<template>` elements are open.
     pub(super) template_depth: u32,
@@ -220,7 +229,7 @@ pub(super) struct Tokenizer {
 }
 
 impl Tokenizer {
-    pub(super) fn new(start_offset: usize, track_bom: bool, stop_on_cdata: bool) -> Self {
+    pub(super) fn new(start_offset: usize, mode: TokenizerMode) -> Self {
         return Self {
             state: TokenizerState::Data,
             offset: start_offset,
@@ -235,22 +244,13 @@ impl Tokenizer {
             declaration: LowerBuf::new(),
             declaration_open: false,
             cdata_matched: 0xFF,
-            stop_on_cdata,
-            prescan: false,
-            track_bom,
+            mode,
             mark_length: 0,
-            ignore_text: false,
+            ignore_text: mode == TokenizerMode::Prescan,
             template_depth: 0,
             attribute: LowerBuf::new(),
             html_is_amp: false,
         };
-    }
-
-    pub(super) fn prescan() -> Self {
-        let mut tok = Self::new(0, false, false);
-        tok.prescan = true;
-        tok.ignore_text = true;
-        return tok;
     }
 
     #[inline]
@@ -340,17 +340,18 @@ impl Tokenizer {
     /// Returns `Some(end_index)` if `on_event` returned [`ScanControl::Break`], where `end_index`
     /// is the index within `chunk` just past the byte that triggered the break (or at the text byte
     /// when broken during a `Data` skip).
-    pub(super) fn feed<F>(&mut self, chunk: &[u8], mut on_event: F) -> Option<usize>
-    where
-        F: FnMut(&Self, TokenEvent) -> ScanControl,
-    {
+    pub(super) fn feed(
+        &mut self,
+        chunk: &[u8],
+        on_event: &mut dyn FnMut(&Self, TokenEvent) -> ScanControl,
+    ) -> Option<usize> {
         let mut index = 0;
         loop {
             match self.skip(&chunk[index..], self.offset + index) {
                 SkipOutcome::Advanced(skipped) => index += skipped,
                 SkipOutcome::TextAt { at, advance } => {
                     index += advance;
-                    if self.dispatch(TokenEvent::Text { at }, &mut on_event) {
+                    if self.dispatch(TokenEvent::Text { at }, on_event) {
                         self.offset += chunk.len();
                         return Some(index);
                     }
@@ -361,7 +362,7 @@ impl Tokenizer {
             let Some(&byte) = chunk.get(index) else {
                 break;
             };
-            if self.step(byte, self.offset + index, &mut on_event) {
+            if self.step(byte, self.offset + index, on_event) {
                 self.offset += chunk.len();
                 return Some(index + 1);
             }
@@ -377,7 +378,8 @@ impl Tokenizer {
         return match self.state {
             TokenizerState::Plaintext => SkipOutcome::Advanced(rest.len()),
             TokenizerState::Data
-                if rest.first() == Some(&b'<') && (!self.track_bom || position >= 3) =>
+                if rest.first() == Some(&b'<')
+                    && (self.mode != TokenizerMode::HeadScan || position >= 3) =>
             {
                 SkipOutcome::Advanced(self.skip_data_tag(rest, position))
             }
@@ -386,10 +388,10 @@ impl Tokenizer {
             }
             TokenizerState::Data => self.skip_data_whitespace(rest, position),
             TokenizerState::BogusComment
-                if (!self.stop_on_cdata && !self.prescan) || self.cdata_matched >= 7 =>
+                if self.mode == TokenizerMode::HeadScan || self.cdata_matched >= 7 =>
             {
                 let skipped = memchr(b'>', rest).unwrap_or(rest.len());
-                if !self.prescan {
+                if self.mode == TokenizerMode::HeadScan {
                     self.declaration.extend_truncated(&rest[..skipped]);
                 }
                 SkipOutcome::Advanced(skipped)
@@ -401,7 +403,11 @@ impl Tokenizer {
             TokenizerState::Tag {
                 closing,
                 mut position,
-            } if self.prescan || closing || !self.name_is(b"html") || self.template_depth > 0 => {
+            } if self.mode != TokenizerMode::HeadScan
+                || closing
+                || !self.name_is(b"html")
+                || self.template_depth > 0 =>
+            {
                 let skipped = scan_tag_to_close(rest, &mut position);
                 self.state = TokenizerState::Tag { closing, position };
                 SkipOutcome::Advanced(skipped)
@@ -437,10 +443,17 @@ impl Tokenizer {
         };
         self.open_markup(position);
         self.name.push(first);
-        let consumed = start + self.scan_tag_name(&rest[start..]);
+        let mut consumed = start + self.scan_tag_name(&rest[start..]);
+        let mut tag_pos = TagPosition::TagName;
+        if closing || self.mode != TokenizerMode::HeadScan {
+            if consumed < rest.len() && !is_tag_name_delimiter(rest[consumed]) {
+                self.name.overflow = true;
+            }
+            consumed += scan_tag_to_close(&rest[consumed..], &mut tag_pos);
+        }
         self.state = TokenizerState::Tag {
             closing,
-            position: TagPosition::TagName,
+            position: tag_pos,
         };
         return consumed;
     }
@@ -472,13 +485,17 @@ impl Tokenizer {
     #[inline]
     fn skip_tag_name(&mut self, rest: &[u8], closing: bool) -> usize {
         let i = self.scan_tag_name(rest);
-        if i != 0 || (!closing && !self.name_checked) {
+        if i != 0 || (!closing && self.mode == TokenizerMode::HeadScan && !self.name_checked) {
             return i;
         }
-        return rest
+        let skipped = rest
             .iter()
             .position(|&b| return is_tag_name_delimiter(b))
             .unwrap_or(rest.len());
+        if skipped != 0 {
+            self.name.overflow = true;
+        }
+        return skipped;
     }
 
     #[inline]
@@ -533,10 +550,11 @@ impl Tokenizer {
 
     /// Dispatches `event` to `on_event`, returning `true` if scanning should stop.
     #[inline]
-    fn dispatch<F>(&mut self, event: TokenEvent, on_event: &mut F) -> bool
-    where
-        F: FnMut(&Self, TokenEvent) -> ScanControl,
-    {
+    fn dispatch(
+        &mut self,
+        event: TokenEvent,
+        on_event: &mut dyn FnMut(&Self, TokenEvent) -> ScanControl,
+    ) -> bool {
         return match on_event(self, event) {
             ScanControl::Continue => false,
             ScanControl::ContinueIgnoreText => {
@@ -549,10 +567,12 @@ impl Tokenizer {
 
     /// Consumes a single byte at document `offset`, returning `true` if scanning should stop.
     #[inline]
-    fn step<F>(&mut self, byte: u8, offset: usize, on_event: &mut F) -> bool
-    where
-        F: FnMut(&Self, TokenEvent) -> ScanControl,
-    {
+    fn step(
+        &mut self,
+        byte: u8,
+        offset: usize,
+        on_event: &mut dyn FnMut(&Self, TokenEvent) -> ScanControl,
+    ) -> bool {
         return match self.state {
             TokenizerState::Plaintext => false,
             TokenizerState::Data => {
@@ -599,17 +619,14 @@ impl Tokenizer {
     }
 
     #[inline]
-    fn step_character_reference<F>(
+    fn step_character_reference(
         &mut self,
         mut name: [u8; MAX_REFERENCE],
         length: usize,
         byte: u8,
         offset: usize,
-        on_event: &mut F,
-    ) -> bool
-    where
-        F: FnMut(&Self, TokenEvent) -> ScanControl,
-    {
+        on_event: &mut dyn FnMut(&Self, TokenEvent) -> ScanControl,
+    ) -> bool {
         let continues = byte.is_ascii_alphanumeric() || (length == 0 && byte == b'#');
         if continues && length < MAX_REFERENCE {
             name[length] = byte;
@@ -639,10 +656,12 @@ impl Tokenizer {
     }
 
     #[inline]
-    fn step_tag_open<F>(&mut self, byte: u8, offset: usize, on_event: &mut F) -> bool
-    where
-        F: FnMut(&Self, TokenEvent) -> ScanControl,
-    {
+    fn step_tag_open(
+        &mut self,
+        byte: u8,
+        offset: usize,
+        on_event: &mut dyn FnMut(&Self, TokenEvent) -> ScanControl,
+    ) -> bool {
         match byte {
             b'!' => self.state = TokenizerState::MarkupDeclarationOpen { dashes: 0 },
             b'/' => self.state = TokenizerState::EndTagOpen,
@@ -687,17 +706,14 @@ impl Tokenizer {
     }
 
     #[inline]
-    fn step_tag<F>(
+    fn step_tag(
         &mut self,
         closing: bool,
         position: TagPosition,
         byte: u8,
         offset: usize,
-        on_event: &mut F,
-    ) -> bool
-    where
-        F: FnMut(&Self, TokenEvent) -> ScanControl,
-    {
+        on_event: &mut dyn FnMut(&Self, TokenEvent) -> ScanControl,
+    ) -> bool {
         if tag_closes_on(position, byte) {
             return match closing {
                 true => self.finish_closing_tag(offset, on_event),
@@ -709,16 +725,17 @@ impl Tokenizer {
         if position == TagPosition::TagName && next == TagPosition::TagName {
             self.name.push(byte);
         }
-        if !closing
-            && position == TagPosition::TagName
-            && !self.name_checked
-            && (next != position || self.name.overflow)
-            && self.emit_start_tag_name(on_event).is_none()
-        {
-            return true;
-        }
-        if !self.prescan && !closing && self.name_is(b"html") && self.template_depth == 0 {
-            self.read_html_attribute(position, next, byte);
+        if self.mode == TokenizerMode::HeadScan && !closing {
+            if position == TagPosition::TagName
+                && !self.name_checked
+                && (next != position || self.name.overflow)
+                && self.emit_start_tag_name(on_event).is_none()
+            {
+                return true;
+            }
+            if self.name_is(b"html") && self.template_depth == 0 {
+                self.read_html_attribute(position, next, byte);
+            }
         }
         self.state = TokenizerState::Tag {
             closing,
@@ -728,10 +745,10 @@ impl Tokenizer {
     }
 
     #[inline]
-    fn emit_start_tag_name<F>(&mut self, on_event: &mut F) -> Option<TagClass>
-    where
-        F: FnMut(&Self, TokenEvent) -> ScanControl,
-    {
+    fn emit_start_tag_name(
+        &mut self,
+        on_event: &mut dyn FnMut(&Self, TokenEvent) -> ScanControl,
+    ) -> Option<TagClass> {
         self.name_checked = true;
         let tag = self.tag_class();
         self.cached_tag_class = tag;
@@ -746,10 +763,11 @@ impl Tokenizer {
     }
 
     #[inline]
-    fn finish_closing_tag<F>(&mut self, offset: usize, on_event: &mut F) -> bool
-    where
-        F: FnMut(&Self, TokenEvent) -> ScanControl,
-    {
+    fn finish_closing_tag(
+        &mut self,
+        offset: usize,
+        on_event: &mut dyn FnMut(&Self, TokenEvent) -> ScanControl,
+    ) -> bool {
         if self.closing_raw_text {
             self.closing_raw_text = false;
             self.state = TokenizerState::Data;
@@ -772,24 +790,27 @@ impl Tokenizer {
     }
 
     #[inline]
-    fn finish_start_tag<F>(
+    fn finish_start_tag(
         &mut self,
         position: TagPosition,
         offset: usize,
-        on_event: &mut F,
-    ) -> bool
-    where
-        F: FnMut(&Self, TokenEvent) -> ScanControl,
-    {
-        if position == TagPosition::AttributeName && self.name_is(b"html") {
+        on_event: &mut dyn FnMut(&Self, TokenEvent) -> ScanControl,
+    ) -> bool {
+        if self.mode == TokenizerMode::HeadScan
+            && position == TagPosition::AttributeName
+            && self.name_is(b"html")
+        {
             self.end_html_attribute();
         }
         let tag = match self.name_checked {
             true => self.cached_tag_class,
-            false => match self.emit_start_tag_name(on_event) {
-                Some(tag) => tag,
-                None => return true,
-            },
+            false if self.mode == TokenizerMode::HeadScan => {
+                match self.emit_start_tag_name(on_event) {
+                    Some(tag) => tag,
+                    None => return true,
+                }
+            }
+            false => self.tag_class(),
         };
         let is_raw_text =
             matches!(tag, TagClass::HeadAllowed | TagClass::Other) && self.is_raw_text_element();
@@ -805,7 +826,7 @@ impl Tokenizer {
         if self.dispatch(event, on_event) {
             return true;
         }
-        if self.prescan {
+        if self.mode == TokenizerMode::Prescan {
             self.state = TokenizerState::Data;
             return false;
         }
@@ -827,16 +848,13 @@ impl Tokenizer {
     }
 
     #[inline]
-    fn step_markup_decl_open<F>(
+    fn step_markup_decl_open(
         &mut self,
         dashes: u8,
         byte: u8,
         offset: usize,
-        on_event: &mut F,
-    ) -> bool
-    where
-        F: FnMut(&Self, TokenEvent) -> ScanControl,
-    {
+        on_event: &mut dyn FnMut(&Self, TokenEvent) -> ScanControl,
+    ) -> bool {
         match step_markup_decl_open(dashes, byte) {
             MarkupDeclAction::SawOneDash => {
                 self.state = TokenizerState::MarkupDeclarationOpen { dashes: 1 };
@@ -849,10 +867,10 @@ impl Tokenizer {
             }
             MarkupDeclAction::EnterDeclaration => {
                 self.declaration_open = true;
-                if !self.prescan {
+                if self.mode == TokenizerMode::HeadScan {
                     self.declaration.extend_truncated(&[byte]);
                 }
-                self.cdata_matched = match self.stop_on_cdata || self.prescan {
+                self.cdata_matched = match self.mode != TokenizerMode::HeadScan {
                     true => step_cdata_prefix(0, byte),
                     false => 0xFF,
                 };
@@ -867,16 +885,13 @@ impl Tokenizer {
     }
 
     #[inline]
-    fn step_comment_state<F>(
+    fn step_comment_state(
         &mut self,
         comment_state: CommentState,
         byte: u8,
         offset: usize,
-        on_event: &mut F,
-    ) -> bool
-    where
-        F: FnMut(&Self, TokenEvent) -> ScanControl,
-    {
+        on_event: &mut dyn FnMut(&Self, TokenEvent) -> ScanControl,
+    ) -> bool {
         if comment_closes_on(comment_state, byte) {
             return self.emit_free_markup_end(offset, false, false, on_event);
         }
@@ -885,25 +900,27 @@ impl Tokenizer {
     }
 
     #[inline]
-    fn step_bogus_comment<F>(&mut self, byte: u8, offset: usize, on_event: &mut F) -> bool
-    where
-        F: FnMut(&Self, TokenEvent) -> ScanControl,
-    {
+    fn step_bogus_comment(
+        &mut self,
+        byte: u8,
+        offset: usize,
+        on_event: &mut dyn FnMut(&Self, TokenEvent) -> ScanControl,
+    ) -> bool {
         if byte == b'>' {
-            return self.emit_free_markup_end(
-                offset,
-                self.is_doctype(),
-                self.is_html_doctype(),
-                on_event,
-            );
+            let (is_doctype, is_html_doctype) = match self.mode == TokenizerMode::HeadScan {
+                true => (self.is_doctype(), self.is_html_doctype()),
+                false => (false, false),
+            };
+            return self.emit_free_markup_end(offset, is_doctype, is_html_doctype, on_event);
         }
-        if !self.prescan {
+        if self.mode == TokenizerMode::HeadScan {
             self.declaration.extend_truncated(&[byte]);
+            return false;
         }
-        if (self.stop_on_cdata || self.prescan) && self.cdata_matched < 7 {
+        if self.cdata_matched < 7 {
             self.cdata_matched = step_cdata_prefix(self.cdata_matched, byte);
             if self.cdata_matched == 7 {
-                if self.prescan {
+                if self.mode == TokenizerMode::Prescan {
                     self.state = TokenizerState::Data;
                     return false;
                 }
@@ -919,16 +936,13 @@ impl Tokenizer {
     }
 
     #[inline]
-    fn emit_free_markup_end<F>(
+    fn emit_free_markup_end(
         &mut self,
         offset: usize,
         is_doctype: bool,
         is_html_doctype: bool,
-        on_event: &mut F,
-    ) -> bool
-    where
-        F: FnMut(&Self, TokenEvent) -> ScanControl,
-    {
+        on_event: &mut dyn FnMut(&Self, TokenEvent) -> ScanControl,
+    ) -> bool {
         self.state = TokenizerState::Data;
         return self.dispatch(
             TokenEvent::FreeMarkupEnd {
@@ -941,16 +955,13 @@ impl Tokenizer {
         );
     }
 
-    fn step_raw_text<F>(
+    fn step_raw_text(
         &mut self,
         script: ScriptState,
         byte: u8,
         offset: usize,
-        on_event: &mut F,
-    ) -> bool
-    where
-        F: FnMut(&Self, TokenEvent) -> ScanControl,
-    {
+        on_event: &mut dyn FnMut(&Self, TokenEvent) -> ScanControl,
+    ) -> bool {
         self.push_recent(byte.to_ascii_lowercase());
         let is_script = self.name_is(b"script");
         let delimiter = is_tag_name_delimiter(byte);
@@ -1095,7 +1106,10 @@ impl Tokenizer {
     fn text_start(&mut self, text: &[u8], position: usize, markup_follows: bool) -> Option<usize> {
         const BOM: &[u8] = b"\xEF\xBB\xBF";
         let mut skipped = 0;
-        if self.track_bom && position == self.mark_length && position < BOM.len() {
+        if self.mode == TokenizerMode::HeadScan
+            && position == self.mark_length
+            && position < BOM.len()
+        {
             let mark = &BOM[position..];
             let common = text.len().min(mark.len());
             let broken =
@@ -1218,14 +1232,14 @@ fn scan_tag_to_close(rest: &[u8], position: &mut TagPosition) -> usize {
 }
 
 /// Returns whether `content` holds a character encoding declaration according to the browser's
-/// raw-byte encoding prescan, driven by [`Tokenizer::prescan`].
+/// raw-byte encoding prescan, driven by [`Tokenizer`] in [`TokenizerMode::Prescan`].
 pub(in super::super) fn contains_encoding_declaration(content: &[u8]) -> bool {
     if !holds_meta_tag(content) {
         return false;
     }
     let mut found = false;
-    let mut tokenizer = Tokenizer::prescan();
-    tokenizer.feed(content, |_tok, event| {
+    let mut tokenizer = Tokenizer::new(0, TokenizerMode::Prescan);
+    tokenizer.feed(content, &mut |_tok, event| {
         if let TokenEvent::StartTagEnd {
             start,
             end,

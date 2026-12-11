@@ -13,7 +13,7 @@ use super::super::fsm::{
 use super::super::{DOCUMENT_CHARSET_SCAN_LIMIT, WALK_LIMIT};
 use super::tokenizer::{
     contains_encoding_declaration, is_whitespace_reference, ScanControl, TokenEvent, Tokenizer,
-    TokenizerState,
+    TokenizerMode, TokenizerState,
 };
 
 /// Where [`find_injection_point`] says the snippet goes within the buffered head window.
@@ -235,8 +235,8 @@ pub(in super::super) fn find_injection_point(
     debug_assert!(complete || window.len() >= DOCUMENT_CHARSET_SCAN_LIMIT);
 
     let mut walk = HeadWalk::new(window, head_end);
-    let mut tokenizer = Tokenizer::new(head_end, false, true);
-    tokenizer.feed(&window[head_end..], |tok, event| {
+    let mut tokenizer = Tokenizer::new(head_end, TokenizerMode::HeadWalk);
+    tokenizer.feed(&window[head_end..], &mut |tok, event| {
         return walk.handle_event(tok, event);
     });
 

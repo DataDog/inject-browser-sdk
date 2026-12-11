@@ -11,7 +11,7 @@ use super::super::fsm::{
     can_inject_at_eof, decide_end_tag, decide_non_whitespace_text, decide_start_tag_end,
     decide_start_tag_name, Context, InjectionAction, Phase, Strategy, TagClass, TagPosition,
 };
-use super::tokenizer::{ScanControl, TokenEvent, Tokenizer, TokenizerState};
+use super::tokenizer::{ScanControl, TokenEvent, Tokenizer, TokenizerMode, TokenizerState};
 
 /// Where the snippet goes, as found by [`HeadScanner::scan`].
 ///
@@ -294,7 +294,7 @@ impl HeadScanner {
 
     pub(in super::super) fn with_strategy(strategy: Strategy) -> Self {
         return Self {
-            tokenizer: Tokenizer::new(0, true, false),
+            tokenizer: Tokenizer::new(0, TokenizerMode::HeadScan),
             state: ScannerState::new(strategy),
         };
     }
@@ -432,9 +432,9 @@ impl HeadScanner {
             return None;
         }
         let state = &mut self.state;
-        let break_end = self
-            .tokenizer
-            .feed(chunk, |tok, event| return state.handle_event(tok, event));
+        let break_end = self.tokenizer.feed(chunk, &mut |tok, event| {
+            return state.handle_event(tok, event);
+        });
         if self.state.phase == Phase::Found {
             let end = break_end.unwrap_or(0);
             let free = self.total_free();

@@ -12,7 +12,15 @@
 
 use alloc::vec::Vec;
 
-use super::parser::compare_case_insensitive;
+pub(super) fn compare_case_insensitive(a: &[u8], b_lower_case: &[u8]) -> bool {
+    if a.len() != b_lower_case.len() {
+        return false;
+    }
+    return a
+        .iter()
+        .zip(b_lower_case)
+        .all(|(a, &b_lower_case)| return a.to_ascii_lowercase() == b_lower_case);
+}
 
 /// Every character encoding label the browser can resolve, in the order the WHATWG Encoding
 /// Standard lists them (<https://encoding.spec.whatwg.org/encodings.json>), stored lower case.

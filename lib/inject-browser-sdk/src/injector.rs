@@ -9,11 +9,11 @@ use alloc::vec::Vec;
 use core::mem;
 
 mod encoding;
-mod head_open_tag;
+mod fsm;
 mod parser;
 
-use head_open_tag::{HeadOpenTag, HeadOpenTagLocator, Target};
-use parser::Placement;
+use fsm::{check_charset_safety, CharsetVerdict, Strategy};
+use parser::{HeadPoint, HeadScanner, Placement};
 
 /// Window at the start of the document within which a character encoding declaration is honoured by
 /// browsers, as per the HTML spec
@@ -165,8 +165,8 @@ pub struct Injector<'snippet> {
     /// Whether the snippet has been emitted. Sticky: once injected, we never inject again.
     injected: bool,
 
-    /// Locator for the `<head>` start tag, over the head window and then the rest of the document.
-    head_locator: HeadOpenTagLocator,
+    /// Unified streaming head scanner, over the head window and then the rest of the document.
+    head_locator: HeadScanner,
 
     /// Index just past the `<head>` tag the head window holds, once it has been found there: the
     /// walk of the head starts from it. Set while the walk needs more data than the window.
@@ -215,12 +215,13 @@ impl<'snippet> Injector<'snippet> {
     }
 
     pub fn with_strategy(snippet: &'snippet [u8], strategy: InjectionStrategy) -> Self {
-        let (injector_state, target) = match strategy {
-            InjectionStrategy::HeadCloseTag => {
-                (InjectorState::ScanningForHeadCloseTag, Target::HeadEnd)
-            }
+        let (injector_state, fsm_strategy) = match strategy {
+            InjectionStrategy::HeadCloseTag => (
+                InjectorState::ScanningForHeadCloseTag,
+                Strategy::HeadCloseTag,
+            ),
             InjectionStrategy::HeadOpenTag => {
-                (InjectorState::BufferingHeadWindow, Target::HeadStart)
+                (InjectorState::BufferingHeadWindow, Strategy::HeadOpenTag)
             }
         };
         return Self {
@@ -229,7 +230,7 @@ impl<'snippet> Injector<'snippet> {
             prefix: Vec::new(),
             injector_state,
             injected: false,
-            head_locator: HeadOpenTagLocator::with_target(target),
+            head_locator: HeadScanner::with_strategy(fsm_strategy),
             head_end: None,
             hold_target: DOCUMENT_CHARSET_SCAN_LIMIT,
             window_cut: false,
@@ -653,7 +654,7 @@ impl<'snippet> Injector<'snippet> {
     /// Where the snippet goes, as an offset from the start of the document, given what the locator
     /// found in a chunk starting at `chunk_start`: before where the head closes, before a `</head>`
     /// tag, or after a `<head>` one. `None` when it does not go there after all.
-    fn injection_point(&self, head: HeadOpenTag, chunk_start: usize) -> Option<usize> {
+    fn injection_point(&self, head: HeadPoint, chunk_start: usize) -> Option<usize> {
         // A point in what a flush handed back is gone.
         return self
             .placement(head, chunk_start)
@@ -661,7 +662,7 @@ impl<'snippet> Injector<'snippet> {
     }
 
     /// [`Injector::injection_point`], flushes aside.
-    fn placement(&self, head: HeadOpenTag, chunk_start: usize) -> Option<usize> {
+    fn placement(&self, head: HeadPoint, chunk_start: usize) -> Option<usize> {
         // Evidence counts within EVIDENCE_LIMIT bytes, even when a single chunk holds more: the
         // tag found, within the body, or what came before the head closed.
         if head.breaks {
@@ -694,17 +695,25 @@ impl<'snippet> Injector<'snippet> {
     /// with none before it. `None` while those bytes are still to come, and the document goes on:
     /// `ended` tells it does not.
     fn charset_safe(&self, point: usize, ended: bool) -> Option<bool> {
-        if point >= DOCUMENT_CHARSET_SCAN_LIMIT {
-            return Some(true);
-        }
         let (before, after) = self.prefix.split_at(point.min(self.prefix.len()));
-        if parser::contains_encoding_declaration(before) {
-            return Some(true);
-        }
-        if self.prefix.len() < DOCUMENT_CHARSET_SCAN_LIMIT && !ended {
-            return None;
-        }
-        return Some(!parser::contains_encoding_declaration(after));
+        let declared_before =
+            point < DOCUMENT_CHARSET_SCAN_LIMIT && encoding::contains_encoding_declaration(before);
+        let window_complete = self.prefix.len() >= DOCUMENT_CHARSET_SCAN_LIMIT || ended;
+        let declared_after = point < DOCUMENT_CHARSET_SCAN_LIMIT
+            && !declared_before
+            && window_complete
+            && encoding::contains_encoding_declaration(after);
+        return match check_charset_safety(
+            point as u64,
+            DOCUMENT_CHARSET_SCAN_LIMIT as u64,
+            declared_before,
+            declared_after,
+            window_complete,
+        ) {
+            CharsetVerdict::Safe => Some(true),
+            CharsetVerdict::NeedMore => None,
+            CharsetVerdict::Decline => Some(false),
+        };
     }
 
     /// Past the head window, or from the start for [`InjectionStrategy::HeadCloseTag`]: stream-scans
@@ -897,7 +906,7 @@ impl<'snippet> Injector<'snippet> {
 
     /// Whether the snippet may go after `head`, a `<head>` tag found past the head window or ending
     /// past it: only if the tag starts within the window, or if the document looks like HTML.
-    fn may_inject_after(&self, head: HeadOpenTag) -> bool {
+    fn may_inject_after(&self, head: HeadPoint) -> bool {
         if self.window_cut {
             // Within a window cut short, the meta walk cannot tell where the snippet may go.
             return head.start >= DOCUMENT_CHARSET_SCAN_LIMIT && self.looks_like_html();

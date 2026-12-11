@@ -4,16 +4,68 @@
 //
 // Copyright 2025-Present Datadog, Inc.
 
-//! Tokenizer-level scan of the head of an HTML document, looking for where within it the snippet
-//! goes. See [`find_injection_point`].
+//! Unified streaming HTML head parser for both [`InjectionStrategy::HeadCloseTag`] and
+//! [`InjectionStrategy::HeadOpenTag`].
+//!
+//! A single `memchr`-accelerated streaming [`Tokenizer`] drives both:
+//! - [`HeadScanner`]: streams across arbitrary chunks with O(1) state to locate `<head>`,
+//!   `</head>`, or where the browser closes the head implicitly, delegating every injection
+//!   decision to the pure FSM gates in [`super::fsm`].
+//! - [`find_injection_point`]: drives the exact same [`Tokenizer`] over the buffered head window
+//!   to place the snippet after protected `<meta>` tags (`charset`, `X-UA-Compatible`,
+//!   `Content-Security-Policy`) without duplicating HTML tokenization logic.
 
-use memchr::{memchr, memchr2};
+use memchr::{memchr, memchr2, memchr3};
 
-use super::encoding::{has_encoding_attributes, meta_kind, MetaKind};
-use super::head_open_tag::is_whitespace_reference;
+use super::encoding::{contains_encoding_declaration, meta_kind, MetaKind};
+use super::fsm::{
+    can_inject_at_eof, comment_closes_on, decide_end_tag, decide_head_walk_end_tag,
+    decide_head_walk_start_tag, decide_non_whitespace_text, decide_start_tag_end,
+    decide_start_tag_name, next_template_depth, step_cdata_prefix, step_comment,
+    step_markup_decl_open, step_raw_text_state, step_tag_position, tag_closes_on, CommentState,
+    Context, HeadWalkAction, InjectionAction, MarkupDeclAction, Phase, RawTextAction, ScriptState,
+    Strategy, TagClass, TagPosition,
+};
 use super::{DOCUMENT_CHARSET_SCAN_LIMIT, WALK_LIMIT};
 
-/// Where [`find_injection_point`] says the snippet goes.
+/// Control flow returned by a [`Tokenizer`] event callback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScanControl {
+    Continue,
+    /// Continue scanning while ignoring non-whitespace text in `Data` (body recovery mode).
+    ContinueIgnoreText,
+    Break,
+}
+
+/// Where the snippet goes, as found by [`HeadScanner::scan`].
+///
+/// Either strategy also stops where the browser closes the head without the tag looked for: at body
+/// content (`<body>`, `<div>`, `<img>`…), at text other than whitespace, or at a `</body>`,
+/// `</html>` or `</br>` end tag (and a `</head>` one, looking for `<head>`). The snippet goes right
+/// before that point, which the browser still parses within the head, provided the document is one
+/// (`strong_evidence`): `breaks` is set then.
+///
+/// When the head closes before any such evidence, and does so on a tag, the document may be one
+/// whose head an earlier error closed, a server warning printed ahead of it for instance: the
+/// scanner then reads on as the browser does, within the body, and stops right before the first
+/// `<html>` or `<body>` start tag, `breaks` set, or gives up at foreign content (`<svg>`,
+/// `<math>`), which it does not follow, or at a `<frameset>`, where the snippet would be dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct HeadPoint {
+    /// Offset of its `<` from the start of the document, across every chunk scanned: where the
+    /// snippet goes when it goes before it. For a break on text, the offset of that text.
+    pub(super) start: usize,
+
+    /// Index just past its `>`, within the chunk the match was completed in. Only meaningful for a
+    /// `<head>` start tag, which the snippet goes after.
+    pub(super) end: usize,
+
+    /// Whether the browser closes the head at `start`, rather than the tag being the one looked for:
+    /// the snippet goes right before `start` then.
+    pub(super) breaks: bool,
+}
+
+/// Where [`find_injection_point`] says the snippet goes within the buffered head window.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub(super) enum Placement {
     /// At this index of the window.
@@ -25,162 +77,1458 @@ pub(super) enum Placement {
     Decline,
 }
 
+/// Longest tag name the tokenizer has to tell apart, `plaintext`.
+const MAX_TAG_NAME: usize = 9;
+
+/// Longest sequence raw text content is matched against: `</noscript` and its delimiter.
+const MAX_RECENT: usize = 11;
+
+/// Longest character reference read after its `&`, to tell a whitespace one: `#x0000000020` and the
+/// like are text then, rather than held without bound.
+const MAX_REFERENCE: usize = 12;
+
+/// How many bytes of a `<!` declaration are kept, to tell a `<!DOCTYPE html>` one.
+const MAX_DECLARATION: usize = 16;
+
+/// Longest attribute name of the `<html>` tag kept, to tell an AMP document: `amp4email`.
+const MAX_ATTRIBUTE: usize = 9;
+
+/// End tags that close the head in `before head` / `in head` insertion modes.
+const CLOSES_HEAD: &[&[u8]] = &[b"head", b"body", b"html", b"br"];
+
+/// The attributes that make an `<html>` tag the root of an AMP document, whose rules forbid any
+/// script but its own: the snippet is kept out of one.
+const AMP_ATTRIBUTES: &[&[u8]] = &[
+    b"amp",
+    "\u{26A1}".as_bytes(),
+    b"amp4email",
+    "\u{26A1}4email".as_bytes(),
+    b"amp4ads",
+    "\u{26A1}4ads".as_bytes(),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenizerState {
+    Data,
+    /// Just past a `<`.
+    TagOpen,
+    /// Just past a `</`.
+    EndTagOpen,
+    Tag {
+        closing: bool,
+        position: TagPosition,
+    },
+    /// Just past a `<!`, holding how many of the dashes opening a comment were read.
+    MarkupDeclarationOpen {
+        dashes: u8,
+    },
+    /// Within an HTML comment (`<!-- ... -->` or `--!>`).
+    Comment(CommentState),
+    /// A doctype, a `<?…>`, or any `<!…>` that opens no comment: all end at the very next `>`.
+    BogusComment,
+    /// Within the content of the raw text element named [`Tokenizer::name`].
+    RawText {
+        script: ScriptState,
+    },
+    /// Past a `<plaintext>` tag, which nothing ends.
+    Plaintext,
+    /// A character reference in text, past its `&` (at `markup_start`): one that decodes to
+    /// whitespace keeps the head open, any other is text.
+    CharacterReference {
+        name: [u8; MAX_REFERENCE],
+        length: usize,
+    },
+}
+
+/// Token events emitted by the unified streaming [`Tokenizer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenEvent {
+    /// Non-whitespace text (or non-whitespace character reference, or stray `<`) starting at `at`.
+    Text { at: usize },
+    /// A comment, bogus comment, or doctype closed at `end` (`>` was at `end - 1`).
+    FreeMarkupEnd {
+        start: usize,
+        end: usize,
+        is_doctype: bool,
+        is_html_doctype: bool,
+    },
+    /// A `<![CDATA[` sequence starting at `start` (emitted only when `stop_on_cdata` is set).
+    Cdata { start: usize },
+    /// A start tag's name was completed (or overflowed [`MAX_TAG_NAME`]).
+    StartTagName { start: usize, tag: TagClass },
+    /// A start tag closed at `end` (`>` was at `end - 1`).
+    StartTagEnd {
+        start: usize,
+        end: usize,
+        tag: TagClass,
+        self_closing: bool,
+        html_is_amp: bool,
+        is_title: bool,
+        is_raw_text: bool,
+    },
+    /// An end tag closed at `end` (`>` was at `end - 1`).
+    EndTag {
+        start: usize,
+        end: usize,
+        tag: TagClass,
+    },
+    /// A raw-text element's closing tag finished at `end` (`>` was at `end - 1`).
+    RawTextEnd { end: usize },
+}
+
+/// Single streaming HTML tokenizer shared by [`HeadScanner`] and [`find_injection_point`].
+///
+/// Tracks HTML tokenizer states across arbitrary chunk boundaries with O(1) fixed storage,
+/// delegating tag-attribute quoting and comment termination to [`super::fsm`] and accelerating
+/// bulk runs with `memchr`.
+struct Tokenizer {
+    state: TokenizerState,
+    /// Number of bytes scanned so far, across every chunk.
+    offset: usize,
+    /// Number of free whitespace/BOM bytes skipped in `Data` before the head closed.
+    free_whitespace: usize,
+    /// Offset of the `<` that started the markup being read, or of the `&` of a character
+    /// reference.
+    markup_start: usize,
+    /// Lower case name of the tag being read, or of the raw text element whose content is being
+    /// read. Longer names are cut to [`MAX_TAG_NAME`] bytes, with `name_overflow` set.
+    name: [u8; MAX_TAG_NAME],
+    name_length: usize,
+    name_overflow: bool,
+    name_checked: bool,
+    /// The last bytes of raw text content, lower case, to match its closing tag across chunks.
+    recent: [u8; MAX_RECENT],
+    recent_length: usize,
+    /// Whether the end tag currently being read is finishing a raw text element (e.g. `</script >`).
+    closing_raw_text: bool,
+    /// The first bytes of the `<!` declaration being read, lower case, and whether the markup is one.
+    declaration: [u8; MAX_DECLARATION],
+    declaration_length: usize,
+    declaration_open: bool,
+    /// Case-sensitive match progress against `b"[CDATA["` after `<!` (`0xFF` once mismatched).
+    cdata_matched: u8,
+    stop_on_cdata: bool,
+    /// Whether to recognize a leading UTF-8 BOM at offset 0.
+    track_bom: bool,
+    mark_length: usize,
+    /// Whether non-whitespace text in `Data` is currently ignored (body recovery mode).
+    ignore_text: bool,
+    /// How many `<template>` elements are open.
+    template_depth: u32,
+    /// Attribute name of the current `<html>` tag being read, lower case.
+    attribute: [u8; MAX_ATTRIBUTE],
+    attribute_length: usize,
+    attribute_overflow: bool,
+    html_is_amp: bool,
+}
+
+impl Tokenizer {
+    fn new(start_offset: usize, track_bom: bool, stop_on_cdata: bool) -> Self {
+        return Self {
+            state: TokenizerState::Data,
+            offset: start_offset,
+            free_whitespace: 0,
+            markup_start: start_offset,
+            name: [0; MAX_TAG_NAME],
+            name_length: 0,
+            name_overflow: false,
+            name_checked: false,
+            recent: [0; MAX_RECENT],
+            recent_length: 0,
+            closing_raw_text: false,
+            declaration: [0; MAX_DECLARATION],
+            declaration_length: 0,
+            declaration_open: false,
+            cdata_matched: 0xFF,
+            stop_on_cdata,
+            track_bom,
+            mark_length: 0,
+            ignore_text: false,
+            template_depth: 0,
+            attribute: [0; MAX_ATTRIBUTE],
+            attribute_length: 0,
+            attribute_overflow: false,
+            html_is_amp: false,
+        };
+    }
+
+    /// Maps the current tokenizer state to [`Context`] for the FSM gates in [`super::fsm`].
+    fn context(&self) -> Context {
+        return match self.state {
+            TokenizerState::Data
+            | TokenizerState::TagOpen
+            | TokenizerState::EndTagOpen
+            | TokenizerState::CharacterReference { .. } => Context::Data,
+            TokenizerState::Tag { .. } => Context::Tag,
+            TokenizerState::Comment(_) => Context::Comment,
+            TokenizerState::MarkupDeclarationOpen { .. } | TokenizerState::BogusComment => {
+                Context::BogusComment
+            }
+            TokenizerState::RawText { .. } => Context::RawText,
+            TokenizerState::Plaintext => Context::Plaintext,
+        };
+    }
+
+    fn tag_class(&self) -> TagClass {
+        if self.name_overflow {
+            return TagClass::Other;
+        }
+        return match &self.name[..self.name_length] {
+            b"html" => TagClass::Html,
+            b"head" => TagClass::Head,
+            b"body" => TagClass::Body,
+            b"meta" => TagClass::Meta,
+            b"template" => TagClass::Template,
+            b"svg" | b"math" => TagClass::Foreign,
+            b"frameset" => TagClass::Frameset,
+            b"base" | b"basefont" | b"bgsound" | b"link" | b"noframes" | b"noscript"
+            | b"script" | b"style" | b"title" => TagClass::HeadAllowed,
+            b"plaintext" => TagClass::Plaintext,
+            b"br" => TagClass::Br,
+            _ => TagClass::Other,
+        };
+    }
+
+    fn is_raw_text_element(&self) -> bool {
+        if self.name_overflow {
+            return false;
+        }
+        return matches!(
+            &self.name[..self.name_length],
+            b"script"
+                | b"style"
+                | b"title"
+                | b"textarea"
+                | b"xmp"
+                | b"iframe"
+                | b"noembed"
+                | b"noframes"
+                | b"noscript"
+        );
+    }
+
+    fn name_is(&self, expected: &[u8]) -> bool {
+        return !self.name_overflow && &self.name[..self.name_length] == expected;
+    }
+
+    /// Whether the unfinished markup currently being read could still turn out to be a `<meta>`
+    /// start tag.
+    fn could_be_meta_start_tag(&self) -> bool {
+        return match self.state {
+            TokenizerState::TagOpen => true,
+            TokenizerState::Tag {
+                closing: false,
+                position: TagPosition::TagName,
+            } => {
+                !self.name_overflow
+                    && self.name_length <= b"meta".len()
+                    && b"meta".starts_with(&self.name[..self.name_length])
+            }
+            TokenizerState::Tag { closing: false, .. } => self.name_is(b"meta"),
+            _ => false,
+        };
+    }
+
+    /// Feeds `chunk` through the tokenizer, invoking `on_event` for each token event.
+    ///
+    /// Returns `Some(end_index)` if `on_event` returned [`ScanControl::Break`], where `end_index`
+    /// is the index within `chunk` just past the byte that triggered the break (or at the text byte
+    /// when broken during a `Data` skip).
+    fn feed<F>(&mut self, chunk: &[u8], mut on_event: F) -> Option<usize>
+    where
+        F: FnMut(&Self, TokenEvent) -> ScanControl,
+    {
+        let mut index = 0;
+        loop {
+            let skip_result = self.skip(&chunk[index..], self.offset + index);
+            match skip_result {
+                SkipOutcome::Advanced(skipped) => index += skipped,
+                SkipOutcome::TextAt { at, advance } => {
+                    index += advance;
+                    match on_event(self, TokenEvent::Text { at }) {
+                        ScanControl::Break => {
+                            self.offset += chunk.len();
+                            return Some(index);
+                        }
+                        ScanControl::ContinueIgnoreText => self.ignore_text = true,
+                        ScanControl::Continue => {}
+                    }
+                    if index < chunk.len() {
+                        index += 1;
+                    }
+                    continue;
+                }
+            }
+            let Some(&byte) = chunk.get(index) else {
+                break;
+            };
+            if self.step(byte, self.offset + index, &mut on_event) {
+                self.offset += chunk.len();
+                return Some(index + 1);
+            }
+            index += 1;
+        }
+        self.offset += chunk.len();
+        return None;
+    }
+
+    /// Skips runs of bytes that leave the tokenizer state unchanged using `memchr`.
+    fn skip(&mut self, rest: &[u8], position: usize) -> SkipOutcome {
+        return match self.state {
+            TokenizerState::Plaintext => SkipOutcome::Advanced(rest.len()),
+            TokenizerState::Data if self.template_depth > 0 || self.ignore_text => {
+                SkipOutcome::Advanced(memchr(b'<', rest).unwrap_or(rest.len()))
+            }
+            TokenizerState::Data => {
+                let skipped = memchr2(b'<', b'&', rest).unwrap_or(rest.len());
+                let markup_follows = skipped < rest.len();
+                if let Some(text) = self.text_start(&rest[..skipped], position, markup_follows) {
+                    return SkipOutcome::TextAt {
+                        at: text,
+                        advance: text.saturating_sub(position),
+                    };
+                }
+                self.free_whitespace += skipped;
+                SkipOutcome::Advanced(skipped)
+            }
+            TokenizerState::BogusComment if !self.stop_on_cdata || self.cdata_matched >= 7 => {
+                let skipped = memchr(b'>', rest).unwrap_or(rest.len());
+                self.push_declaration(&rest[..skipped]);
+                SkipOutcome::Advanced(skipped)
+            }
+            TokenizerState::Tag {
+                position: TagPosition::QuotedDouble,
+                ..
+            } => SkipOutcome::Advanced(memchr(b'"', rest).unwrap_or(rest.len())),
+            TokenizerState::Tag {
+                position: TagPosition::QuotedSingle,
+                ..
+            } => SkipOutcome::Advanced(memchr(b'\'', rest).unwrap_or(rest.len())),
+            TokenizerState::Comment(_) => {
+                let skipped = memchr3(b'-', b'!', b'>', rest).unwrap_or(rest.len());
+                if skipped != 0 {
+                    self.state = TokenizerState::Comment(CommentState::Text);
+                }
+                SkipOutcome::Advanced(skipped)
+            }
+            TokenizerState::RawText { .. } if !self.recent_holds_sequence_start() => {
+                let skipped = match self.name_is(b"script") {
+                    true => memchr2(b'<', b'-', rest).unwrap_or(rest.len()),
+                    false => memchr(b'<', rest).unwrap_or(rest.len()),
+                };
+                if skipped != 0 {
+                    self.recent_length = 0;
+                }
+                SkipOutcome::Advanced(skipped)
+            }
+            _ => SkipOutcome::Advanced(0),
+        };
+    }
+
+    /// Dispatches `event` to `on_event`, returning `true` if scanning should stop.
+    fn dispatch<F>(&mut self, event: TokenEvent, on_event: &mut F) -> bool
+    where
+        F: FnMut(&Self, TokenEvent) -> ScanControl,
+    {
+        return match on_event(self, event) {
+            ScanControl::Continue => false,
+            ScanControl::ContinueIgnoreText => {
+                self.ignore_text = true;
+                false
+            }
+            ScanControl::Break => true,
+        };
+    }
+
+    /// Consumes a single byte at document `offset`, returning `true` if scanning should stop.
+    fn step<F>(&mut self, byte: u8, offset: usize, on_event: &mut F) -> bool
+    where
+        F: FnMut(&Self, TokenEvent) -> ScanControl,
+    {
+        match self.state {
+            TokenizerState::Plaintext => {}
+
+            TokenizerState::Data => match byte {
+                b'<' => self.open_markup(offset),
+                b'&' if self.template_depth == 0 && !self.ignore_text => {
+                    self.markup_start = offset;
+                    self.state = TokenizerState::CharacterReference {
+                        name: [0; MAX_REFERENCE],
+                        length: 0,
+                    };
+                }
+                _ => {}
+            },
+
+            TokenizerState::CharacterReference { mut name, length } => {
+                let continues = byte.is_ascii_alphanumeric() || (length == 0 && byte == b'#');
+                if continues && length < MAX_REFERENCE {
+                    name[length] = byte;
+                    self.state = TokenizerState::CharacterReference {
+                        name,
+                        length: length + 1,
+                    };
+                    return false;
+                }
+                if !is_whitespace_reference(&name[..length], byte == b';') {
+                    self.state = TokenizerState::Data;
+                    return self.dispatch(
+                        TokenEvent::Text {
+                            at: self.markup_start,
+                        },
+                        on_event,
+                    );
+                } else if byte == b';' {
+                    self.state = TokenizerState::Data;
+                } else if !matches!(byte, b'<' | b'&' | b'\t' | b'\n' | b'\x0C' | b'\r' | b' ') {
+                    self.state = TokenizerState::Data;
+                    return self.dispatch(TokenEvent::Text { at: offset }, on_event);
+                } else {
+                    // The whitespace reference ends before this byte, which is read as Data.
+                    self.state = TokenizerState::Data;
+                    return self.step(byte, offset, on_event);
+                }
+            }
+
+            TokenizerState::TagOpen => {
+                if !matches!(byte, b'!' | b'/' | b'?') && !byte.is_ascii_alphabetic() {
+                    if self.template_depth == 0 && !self.ignore_text {
+                        self.state = TokenizerState::Data;
+                        return self.dispatch(
+                            TokenEvent::Text {
+                                at: self.markup_start,
+                            },
+                            on_event,
+                        );
+                    }
+                    if byte == b'<' {
+                        self.open_markup(offset);
+                    } else {
+                        self.state = TokenizerState::Data;
+                    }
+                    return false;
+                }
+                match byte {
+                    b'!' => self.state = TokenizerState::MarkupDeclarationOpen { dashes: 0 },
+                    b'/' => self.state = TokenizerState::EndTagOpen,
+                    b'?' => self.state = TokenizerState::BogusComment,
+                    _ => {
+                        self.push_name(byte);
+                        self.state = TokenizerState::Tag {
+                            closing: false,
+                            position: TagPosition::TagName,
+                        };
+                    }
+                }
+            }
+
+            TokenizerState::EndTagOpen => match byte {
+                // `</>` is dropped altogether.
+                b'>' => self.state = TokenizerState::Data,
+                _ if byte.is_ascii_alphabetic() => {
+                    self.push_name(byte);
+                    self.state = TokenizerState::Tag {
+                        closing: true,
+                        position: TagPosition::TagName,
+                    };
+                }
+                // `</` followed by anything but a letter is a bogus comment.
+                _ => self.state = TokenizerState::BogusComment,
+            },
+
+            TokenizerState::Tag { closing, position } => {
+                if tag_closes_on(position, byte) {
+                    if closing {
+                        if self.closing_raw_text {
+                            self.closing_raw_text = false;
+                            self.state = TokenizerState::Data;
+                            return self
+                                .dispatch(TokenEvent::RawTextEnd { end: offset + 1 }, on_event);
+                        }
+                        let tag = self.tag_class();
+                        if tag == TagClass::Template {
+                            self.template_depth = next_template_depth(self.template_depth, false);
+                        }
+                        let stop = self.dispatch(
+                            TokenEvent::EndTag {
+                                start: self.markup_start,
+                                end: offset + 1,
+                                tag,
+                            },
+                            on_event,
+                        );
+                        self.state = TokenizerState::Data;
+                        return stop;
+                    }
+
+                    if position == TagPosition::AttributeName && self.name_is(b"html") {
+                        self.end_html_attribute();
+                    }
+                    if !self.name_checked {
+                        self.name_checked = true;
+                        let tag = self.tag_class();
+                        if self.dispatch(
+                            TokenEvent::StartTagName {
+                                start: self.markup_start,
+                                tag,
+                            },
+                            on_event,
+                        ) {
+                            return true;
+                        }
+                    }
+                    let tag = self.tag_class();
+                    let self_closing = position == TagPosition::SelfClosing;
+                    let html_is_amp = self.html_is_amp;
+                    let is_title = self.name_is(b"title");
+                    let is_raw_text = self.is_raw_text_element();
+                    if self.dispatch(
+                        TokenEvent::StartTagEnd {
+                            start: self.markup_start,
+                            end: offset + 1,
+                            tag,
+                            self_closing,
+                            html_is_amp,
+                            is_title,
+                            is_raw_text,
+                        },
+                        on_event,
+                    ) {
+                        return true;
+                    }
+                    if tag == TagClass::Template {
+                        self.template_depth = next_template_depth(self.template_depth, true);
+                        self.state = TokenizerState::Data;
+                    } else if tag == TagClass::Plaintext {
+                        self.state = TokenizerState::Plaintext;
+                    } else if is_raw_text {
+                        self.recent_length = 0;
+                        self.state = TokenizerState::RawText {
+                            script: ScriptState::Data,
+                        };
+                    } else {
+                        self.state = TokenizerState::Data;
+                    }
+                    return false;
+                }
+
+                let next = step_tag_position(position, byte);
+                if position == TagPosition::TagName && next == TagPosition::TagName {
+                    self.push_name(byte);
+                }
+                if !closing
+                    && position == TagPosition::TagName
+                    && !self.name_checked
+                    && (next != position || self.name_overflow)
+                {
+                    self.name_checked = true;
+                    let tag = self.tag_class();
+                    if self.dispatch(
+                        TokenEvent::StartTagName {
+                            start: self.markup_start,
+                            tag,
+                        },
+                        on_event,
+                    ) {
+                        return true;
+                    }
+                }
+                if !closing && self.name_is(b"html") && self.template_depth == 0 {
+                    self.read_html_attribute(position, next, byte);
+                }
+                self.state = TokenizerState::Tag {
+                    closing,
+                    position: next,
+                };
+            }
+
+            TokenizerState::MarkupDeclarationOpen { dashes } => {
+                match step_markup_decl_open(dashes, byte) {
+                    MarkupDeclAction::SawOneDash => {
+                        self.state = TokenizerState::MarkupDeclarationOpen { dashes: 1 };
+                    }
+                    MarkupDeclAction::EnterComment => {
+                        self.state = TokenizerState::Comment(CommentState::OpenDash2);
+                    }
+                    MarkupDeclAction::CloseEmpty => {
+                        self.state = TokenizerState::Data;
+                        return self.dispatch(
+                            TokenEvent::FreeMarkupEnd {
+                                start: self.markup_start,
+                                end: offset + 1,
+                                is_doctype: false,
+                                is_html_doctype: false,
+                            },
+                            on_event,
+                        );
+                    }
+                    MarkupDeclAction::EnterDeclaration => {
+                        self.declaration_open = true;
+                        self.push_declaration(&[byte]);
+                        self.cdata_matched = match self.stop_on_cdata {
+                            true => step_cdata_prefix(0, byte),
+                            false => 0xFF,
+                        };
+                        self.state = TokenizerState::BogusComment;
+                    }
+                    MarkupDeclAction::EnterBogusComment => {
+                        self.cdata_matched = 0xFF;
+                        self.state = TokenizerState::BogusComment;
+                    }
+                }
+            }
+
+            TokenizerState::Comment(comment_state) => {
+                if comment_closes_on(comment_state, byte) {
+                    self.state = TokenizerState::Data;
+                    return self.dispatch(
+                        TokenEvent::FreeMarkupEnd {
+                            start: self.markup_start,
+                            end: offset + 1,
+                            is_doctype: false,
+                            is_html_doctype: false,
+                        },
+                        on_event,
+                    );
+                }
+                self.state = TokenizerState::Comment(step_comment(comment_state, byte));
+            }
+
+            TokenizerState::BogusComment => {
+                if byte == b'>' {
+                    let is_doctype = self.is_doctype();
+                    let is_html_doctype = self.is_html_doctype();
+                    self.state = TokenizerState::Data;
+                    return self.dispatch(
+                        TokenEvent::FreeMarkupEnd {
+                            start: self.markup_start,
+                            end: offset + 1,
+                            is_doctype,
+                            is_html_doctype,
+                        },
+                        on_event,
+                    );
+                }
+                self.push_declaration(&[byte]);
+                if self.stop_on_cdata && self.cdata_matched < 7 {
+                    self.cdata_matched = step_cdata_prefix(self.cdata_matched, byte);
+                    if self.cdata_matched == 7 {
+                        return self.dispatch(
+                            TokenEvent::Cdata {
+                                start: self.markup_start,
+                            },
+                            on_event,
+                        );
+                    }
+                }
+            }
+
+            TokenizerState::RawText { script } => {
+                return self.step_raw_text(script, byte, offset, on_event);
+            }
+        }
+        return false;
+    }
+
+    fn step_raw_text<F>(
+        &mut self,
+        script: ScriptState,
+        byte: u8,
+        offset: usize,
+        on_event: &mut F,
+    ) -> bool
+    where
+        F: FnMut(&Self, TokenEvent) -> ScanControl,
+    {
+        self.push_recent(byte.to_ascii_lowercase());
+        let is_script = self.name_is(b"script");
+        let delimiter = matches!(byte, b'\t' | b'\n' | b'\x0C' | b'\r' | b' ' | b'/' | b'>');
+
+        let sees_comment_open = is_script && self.recent_ends_with(&[b"<!--"], false);
+        let sees_comment_close = is_script && self.recent_ends_with(&[b"-->"], false);
+        let sees_script_open = is_script && delimiter && self.recent_ends_with(&[b"<script"], true);
+        let sees_end_tag =
+            delimiter && self.recent_ends_with(&[b"</", &self.name[..self.name_length]], true);
+
+        match step_raw_text_state(
+            script,
+            is_script,
+            sees_comment_open,
+            sees_comment_close,
+            sees_script_open,
+            sees_end_tag,
+            byte == b'>',
+        ) {
+            RawTextAction::StayData => {
+                self.state = TokenizerState::RawText {
+                    script: ScriptState::Data,
+                };
+            }
+            RawTextAction::StayEscaped => {
+                self.state = TokenizerState::RawText {
+                    script: ScriptState::Escaped,
+                };
+            }
+            RawTextAction::StayDoubleEscaped => {
+                self.state = TokenizerState::RawText {
+                    script: ScriptState::DoubleEscaped,
+                };
+            }
+            RawTextAction::CloseImmediate => {
+                self.state = TokenizerState::Data;
+                return self.dispatch(TokenEvent::RawTextEnd { end: offset + 1 }, on_event);
+            }
+            RawTextAction::EnterClosingTag => {
+                let position = match byte {
+                    b'/' => TagPosition::SelfClosing,
+                    _ => TagPosition::BeforeAttributeName,
+                };
+                self.closing_raw_text = true;
+                self.state = TokenizerState::Tag {
+                    closing: true,
+                    position,
+                };
+            }
+        }
+        return false;
+    }
+
+    fn open_markup(&mut self, offset: usize) {
+        self.markup_start = offset;
+        self.name_length = 0;
+        self.name_overflow = false;
+        self.name_checked = false;
+        self.closing_raw_text = false;
+        self.declaration_length = 0;
+        self.declaration_open = false;
+        self.cdata_matched = 0xFF;
+        self.attribute_length = 0;
+        self.attribute_overflow = false;
+        self.html_is_amp = false;
+        self.state = TokenizerState::TagOpen;
+    }
+
+    fn push_name(&mut self, byte: u8) {
+        if self.name_length < MAX_TAG_NAME {
+            self.name[self.name_length] = byte.to_ascii_lowercase();
+            self.name_length += 1;
+        } else {
+            self.name_overflow = true;
+        }
+    }
+
+    fn read_html_attribute(&mut self, position: TagPosition, next: TagPosition, byte: u8) {
+        match (position, next) {
+            (TagPosition::AttributeName, TagPosition::AttributeName) => self.push_attribute(byte),
+            (_, TagPosition::AttributeName) => {
+                self.attribute_length = 0;
+                self.attribute_overflow = false;
+                self.push_attribute(byte);
+            }
+            (TagPosition::AttributeName, _) => self.end_html_attribute(),
+            _ => {}
+        }
+    }
+
+    fn push_attribute(&mut self, byte: u8) {
+        if self.attribute_length < MAX_ATTRIBUTE {
+            self.attribute[self.attribute_length] = byte.to_ascii_lowercase();
+            self.attribute_length += 1;
+        } else {
+            self.attribute_overflow = true;
+        }
+    }
+
+    fn end_html_attribute(&mut self) {
+        let attribute = &self.attribute[..self.attribute_length];
+        if !self.attribute_overflow && AMP_ATTRIBUTES.contains(&attribute) {
+            self.html_is_amp = true;
+        }
+        self.attribute_length = 0;
+        self.attribute_overflow = false;
+    }
+
+    fn push_declaration(&mut self, bytes: &[u8]) {
+        let taken = bytes.len().min(MAX_DECLARATION - self.declaration_length);
+        for (slot, byte) in self.declaration[self.declaration_length..]
+            .iter_mut()
+            .zip(&bytes[..taken])
+        {
+            *slot = byte.to_ascii_lowercase();
+        }
+        self.declaration_length += taken;
+    }
+
+    fn is_doctype(&self) -> bool {
+        return self.declaration_open
+            && self.declaration[..self.declaration_length].starts_with(b"doctype");
+    }
+
+    fn is_html_doctype(&self) -> bool {
+        if !self.declaration_open {
+            return false;
+        }
+        let Some(rest) = self.declaration[..self.declaration_length].strip_prefix(b"doctype")
+        else {
+            return false;
+        };
+        let rest = rest.trim_ascii_start();
+        let Some(after) = rest.strip_prefix(b"html") else {
+            return false;
+        };
+        return after
+            .first()
+            .is_none_or(|byte| return byte.is_ascii_whitespace());
+    }
+
+    fn recent_holds_sequence_start(&self) -> bool {
+        return self.recent[..self.recent_length]
+            .iter()
+            .any(|&byte| return byte == b'<' || byte == b'-');
+    }
+
+    fn push_recent(&mut self, byte: u8) {
+        if self.recent_length == MAX_RECENT {
+            self.recent.copy_within(1.., 0);
+            self.recent_length -= 1;
+        }
+        self.recent[self.recent_length] = byte;
+        self.recent_length += 1;
+    }
+
+    fn recent_ends_with(&self, parts: &[&[u8]], delimited: bool) -> bool {
+        let recent = &self.recent[..self.recent_length - usize::from(delimited)];
+        let total: usize = parts.iter().map(|part| return part.len()).sum();
+        if recent.len() < total {
+            return false;
+        }
+        let mut index = recent.len() - total;
+        for part in parts {
+            if &recent[index..index + part.len()] != *part {
+                return false;
+            }
+            index += part.len();
+        }
+        return true;
+    }
+
+    /// The offset from the start of the document of the first byte of `text`, read in `Data` from
+    /// `position` on, that is neither whitespace nor part of a leading UTF-8 BOM.
+    fn text_start(&mut self, text: &[u8], position: usize, markup_follows: bool) -> Option<usize> {
+        const BOM: &[u8] = b"\xEF\xBB\xBF";
+        let mut skipped = 0;
+        if self.track_bom && position == self.mark_length && position < BOM.len() {
+            let mark = &BOM[position..];
+            let common = text.len().min(mark.len());
+            let broken =
+                text[..common] != mark[..common] || (common < mark.len() && markup_follows);
+            match broken {
+                true if position > 0 => return Some(0),
+                true => {}
+                false => {
+                    self.mark_length += common;
+                    skipped = common;
+                }
+            }
+        }
+        return text[skipped..]
+            .iter()
+            .position(|&byte| return !matches!(byte, b'\t' | b'\n' | b'\x0C' | b'\r' | b' '))
+            .map(|index| return position + skipped + index);
+    }
+}
+
+enum SkipOutcome {
+    Advanced(usize),
+    TextAt { at: usize, advance: usize },
+}
+
+/// Streaming head scanner built on [`Tokenizer`] and the FSM gates in [`super::fsm`].
+///
+/// Used by both [`super::InjectionStrategy::HeadCloseTag`] and
+/// [`super::InjectionStrategy::HeadOpenTag`].
+pub(super) struct HeadScanner {
+    tokenizer: Tokenizer,
+    strategy: Strategy,
+    phase: Phase,
+    entered_body: bool,
+    amp: bool,
+    strong_evidence: bool,
+    html_evidence: Option<usize>,
+    significant_html_evidence: Option<usize>,
+    significant_head_start: Option<usize>,
+    head_start: Option<usize>,
+    free_markup: usize,
+    prologue_end: usize,
+    prologue_open: bool,
+    found_start: usize,
+    found_significant: usize,
+    found_breaks: bool,
+}
+
+impl HeadScanner {
+    #[cfg(test)]
+    pub(super) fn new() -> Self {
+        return Self::with_strategy(Strategy::HeadOpenTag);
+    }
+
+    pub(super) fn with_strategy(strategy: Strategy) -> Self {
+        return Self {
+            tokenizer: Tokenizer::new(0, true, false),
+            strategy,
+            phase: Phase::SearchingHead,
+            entered_body: false,
+            amp: false,
+            strong_evidence: false,
+            html_evidence: None,
+            significant_html_evidence: None,
+            significant_head_start: None,
+            head_start: None,
+            free_markup: 0,
+            prologue_end: 0,
+            prologue_open: true,
+            found_start: 0,
+            found_significant: 0,
+            found_breaks: false,
+        };
+    }
+
+    #[cfg(test)]
+    pub(super) fn html_evidence(&self) -> Option<usize> {
+        return self.html_evidence;
+    }
+
+    pub(super) fn offset(&self) -> usize {
+        return self.tokenizer.offset;
+    }
+
+    pub(super) fn prologue_end(&self) -> usize {
+        return self.prologue_end;
+    }
+
+    pub(super) fn significant_html_evidence(&self) -> Option<usize> {
+        return self.significant_html_evidence;
+    }
+
+    pub(super) fn significant_evidence(&self) -> Option<usize> {
+        return match (self.significant_html_evidence, self.significant_head_start) {
+            (Some(html), Some(head)) => Some(html.min(head)),
+            (html, head) => html.or(head),
+        };
+    }
+
+    fn total_free(&self) -> usize {
+        return self.tokenizer.free_whitespace + self.free_markup;
+    }
+
+    pub(super) fn significant_scanned(&self) -> usize {
+        let free = self.total_free();
+        return match self.tokenizer.state {
+            TokenizerState::TagOpen
+            | TokenizerState::EndTagOpen
+            | TokenizerState::MarkupDeclarationOpen { .. }
+            | TokenizerState::Comment(_)
+            | TokenizerState::BogusComment => self.tokenizer.markup_start - free,
+            _ => self.tokenizer.offset - free,
+        };
+    }
+
+    pub(super) fn significant_pending_tag_start(&self) -> Option<usize> {
+        let free = self.total_free();
+        return self.pending_tag_start().map(|start| return start - free);
+    }
+
+    pub(super) fn pending_point_start(&self) -> Option<usize> {
+        if self.tokenizer.template_depth > 0 || !self.is_searching() {
+            return None;
+        }
+        let body_mode = self.phase == Phase::BodyRecovery;
+        let may_close_head = |complete: bool| {
+            return !body_mode
+                && !self.tokenizer.name_overflow
+                && CLOSES_HEAD.iter().any(|name| {
+                    let read = &self.tokenizer.name[..self.tokenizer.name_length];
+                    return match complete {
+                        true => *name == read,
+                        false => name.starts_with(read),
+                    };
+                });
+        };
+        return match self.tokenizer.state {
+            TokenizerState::TagOpen | TokenizerState::CharacterReference { .. } => {
+                Some(self.tokenizer.markup_start)
+            }
+            TokenizerState::EndTagOpen if !body_mode => Some(self.tokenizer.markup_start),
+            TokenizerState::Tag {
+                closing: false,
+                position: TagPosition::TagName,
+            } if !self.tokenizer.name_checked => Some(self.tokenizer.markup_start),
+            TokenizerState::Tag {
+                closing: true,
+                position: TagPosition::TagName,
+            } if may_close_head(false) => Some(self.tokenizer.markup_start),
+            TokenizerState::Tag { closing: true, .. } if may_close_head(true) => {
+                Some(self.tokenizer.markup_start)
+            }
+            _ => None,
+        };
+    }
+
+    pub(super) fn pending_tag_start(&self) -> Option<usize> {
+        return match self.tokenizer.state {
+            TokenizerState::TagOpen
+            | TokenizerState::Tag {
+                closing: false,
+                position: TagPosition::TagName,
+            } => Some(self.tokenizer.markup_start),
+            TokenizerState::Tag { closing: false, .. } if self.tokenizer.name_is(b"head") => {
+                Some(self.tokenizer.markup_start)
+            }
+            _ => None,
+        };
+    }
+
+    pub(super) fn may_inject_at_end(&self) -> bool {
+        return self.tokenizer.state == TokenizerState::Data
+            && can_inject_at_eof(
+                self.phase,
+                self.tokenizer.context(),
+                self.tokenizer.template_depth,
+                self.amp,
+                self.strong_evidence,
+            );
+    }
+
+    pub(super) fn in_body(&self) -> bool {
+        return self.entered_body;
+    }
+
+    pub(super) fn found_significant(&self) -> usize {
+        return self.found_significant;
+    }
+
+    pub(super) fn is_searching(&self) -> bool {
+        return matches!(self.phase, Phase::SearchingHead | Phase::BodyRecovery)
+            && self.tokenizer.state != TokenizerState::Plaintext;
+    }
+
+    /// Scans the next chunk of the document, returning where the snippet goes if decided within it.
+    pub(super) fn scan(&mut self, chunk: &[u8]) -> Option<HeadPoint> {
+        if !self.is_searching() {
+            self.tokenizer.offset += chunk.len();
+            return None;
+        }
+
+        let strategy = self.strategy;
+        let mut phase = self.phase;
+        let mut entered_body = self.entered_body;
+        let mut amp = self.amp;
+        let mut strong_evidence = self.strong_evidence;
+        let mut html_evidence = self.html_evidence;
+        let mut significant_html_evidence = self.significant_html_evidence;
+        let mut significant_head_start = self.significant_head_start;
+        let mut head_start = self.head_start;
+        let mut free_markup = self.free_markup;
+        let mut prologue_end = self.prologue_end;
+        let mut prologue_open = self.prologue_open;
+        let mut found_start = self.found_start;
+        let mut found_breaks = self.found_breaks;
+
+        let break_end = self.tokenizer.feed(chunk, |tok, event| {
+            let free = tok.free_whitespace + free_markup;
+            let ctx = tok.context();
+            let depth = tok.template_depth;
+            match event {
+                TokenEvent::FreeMarkupEnd {
+                    start,
+                    end,
+                    is_doctype,
+                    is_html_doctype,
+                } => {
+                    if is_doctype && depth == 0 && prologue_open {
+                        prologue_end = end;
+                    }
+                    if is_html_doctype {
+                        if significant_html_evidence.is_none() {
+                            significant_html_evidence = Some(start - free);
+                        }
+                        if depth == 0 {
+                            strong_evidence = true;
+                            if prologue_open {
+                                prologue_end = end;
+                            }
+                        }
+                    }
+                    free_markup += end - start;
+                    return ScanControl::Continue;
+                }
+
+                TokenEvent::Text { at } => {
+                    let action =
+                        decide_non_whitespace_text(phase, ctx, depth, amp, strong_evidence);
+                    match action {
+                        InjectionAction::InjectBefore => {
+                            prologue_open = false;
+                            found_start = at;
+                            found_breaks = true;
+                            phase = Phase::Found;
+                            return ScanControl::Break;
+                        }
+                        InjectionAction::Stop => {
+                            prologue_open = false;
+                            phase = Phase::Stopped;
+                            return ScanControl::Break;
+                        }
+                        _ => return ScanControl::Continue,
+                    }
+                }
+
+                TokenEvent::StartTagName { start, tag } => {
+                    if html_evidence.is_none() && matches!(tag, TagClass::Html | TagClass::Meta) {
+                        html_evidence = Some(start);
+                    }
+                    if significant_html_evidence.is_none()
+                        && matches!(tag, TagClass::Html | TagClass::Meta)
+                    {
+                        significant_html_evidence = Some(start - free);
+                    }
+                    if strategy == Strategy::HeadCloseTag
+                        && head_start.is_none()
+                        && tag == TagClass::Head
+                    {
+                        head_start = Some(start);
+                        significant_head_start = Some(start - free);
+                    }
+                    if depth == 0 && phase == Phase::SearchingHead {
+                        if matches!(tag, TagClass::Html | TagClass::Head) {
+                            strong_evidence = true;
+                        }
+                        if tag == TagClass::Body {
+                            strong_evidence = true;
+                            if significant_html_evidence.is_none() {
+                                significant_html_evidence = Some(start - free);
+                            }
+                        }
+                        if tag != TagClass::Html {
+                            prologue_open = false;
+                        }
+                    }
+                    let action =
+                        decide_start_tag_name(phase, ctx, depth, amp, strong_evidence, tag);
+                    match action {
+                        InjectionAction::InjectBefore => {
+                            found_start = start;
+                            found_breaks = true;
+                            phase = Phase::Found;
+                            return ScanControl::Break;
+                        }
+                        InjectionAction::EnterBodyRecovery => {
+                            prologue_open = false;
+                            phase = Phase::BodyRecovery;
+                            entered_body = true;
+                            return ScanControl::ContinueIgnoreText;
+                        }
+                        InjectionAction::Stop => {
+                            phase = Phase::Stopped;
+                            return ScanControl::Break;
+                        }
+                        _ => return ScanControl::Continue,
+                    }
+                }
+
+                TokenEvent::StartTagEnd {
+                    start,
+                    end,
+                    tag,
+                    self_closing,
+                    html_is_amp,
+                    ..
+                } => {
+                    let action = decide_start_tag_end(
+                        strategy,
+                        phase,
+                        ctx,
+                        depth,
+                        amp,
+                        html_is_amp,
+                        self_closing,
+                        tag,
+                    );
+                    match action {
+                        InjectionAction::InjectAfter => {
+                            found_start = start;
+                            found_breaks = false;
+                            phase = Phase::Found;
+                            return ScanControl::Break;
+                        }
+                        InjectionAction::Stop => {
+                            if tag == TagClass::Html && html_is_amp && depth == 0 {
+                                amp = true;
+                            }
+                            phase = Phase::Stopped;
+                            return ScanControl::Break;
+                        }
+                        _ => {
+                            if tag == TagClass::Html
+                                && depth == 0
+                                && phase == Phase::SearchingHead
+                                && prologue_open
+                            {
+                                prologue_end = end;
+                            }
+                            return ScanControl::Continue;
+                        }
+                    }
+                }
+
+                TokenEvent::EndTag { start, tag, .. } => {
+                    let action =
+                        decide_end_tag(strategy, phase, ctx, depth, amp, strong_evidence, tag);
+                    match action {
+                        InjectionAction::InjectBefore => {
+                            if strategy == Strategy::HeadCloseTag && tag == TagClass::Head {
+                                if significant_head_start.is_none() {
+                                    significant_head_start = Some(start - free);
+                                }
+                                found_start = start;
+                                found_breaks = false;
+                            } else {
+                                prologue_open = false;
+                                found_start = start;
+                                found_breaks = true;
+                            }
+                            phase = Phase::Found;
+                            return ScanControl::Break;
+                        }
+                        InjectionAction::EnterBodyRecovery => {
+                            prologue_open = false;
+                            phase = Phase::BodyRecovery;
+                            entered_body = true;
+                            return ScanControl::ContinueIgnoreText;
+                        }
+                        InjectionAction::Stop => {
+                            phase = Phase::Stopped;
+                            return ScanControl::Break;
+                        }
+                        _ => return ScanControl::Continue,
+                    }
+                }
+
+                TokenEvent::RawTextEnd { .. } | TokenEvent::Cdata { .. } => {
+                    return ScanControl::Continue;
+                }
+            }
+        });
+
+        self.phase = phase;
+        self.entered_body = entered_body;
+        self.amp = amp;
+        self.strong_evidence = strong_evidence;
+        self.html_evidence = html_evidence;
+        self.significant_html_evidence = significant_html_evidence;
+        self.significant_head_start = significant_head_start;
+        self.head_start = head_start;
+        self.free_markup = free_markup;
+        self.prologue_end = prologue_end;
+        self.prologue_open = prologue_open;
+        self.found_start = found_start;
+        self.found_breaks = found_breaks;
+
+        if self.phase == Phase::Found {
+            let end = break_end.unwrap_or(0);
+            let free = self.total_free();
+            self.found_significant = self.found_start - free.min(self.found_start);
+            return Some(HeadPoint {
+                start: self.found_start,
+                end,
+                breaks: self.found_breaks,
+            });
+        }
+        return None;
+    }
+}
+
 /// Returns where to inject the snippet within `window`, the first bytes of the document, given
-/// `head_end`, the index just past the `<head>` start tag. `complete` tells whether `window` is the
-/// whole document; when it is not, it must hold at least [`DOCUMENT_CHARSET_SCAN_LIMIT`] bytes.
+/// `head_end`, the index just past the `<head>` start tag (or the implied head start). `complete`
+/// tells whether `window` is the whole document; when it is not, it must hold at least
+/// [`DOCUMENT_CHARSET_SCAN_LIMIT`] bytes.
 ///
-/// The snippet goes right after the `<head>` tag, unless the head holds a `<meta>` tag the snippet
-/// has to stay behind: then right after the last of them. Those are the ones declaring the character
-/// encoding, the `http-equiv="X-UA-Compatible"` ones and the `http-equiv="Content-Security-Policy"`
-/// ones (see [`meta_kind`]). Every other `<meta>` tag, SEO, Open Graph, viewport or the tracer's
-/// `dd-trace-id`, is left behind the snippet.
-///
-/// The tags of the head are walked from the `<head>` tag on, and the walk stops at:
-/// * the `</head>` tag, or a `</body>`, `</html>` or `</br>` one, which close the head as well,
-/// * a start tag the head cannot hold (anything but `base`, `basefont`, `bgsound`, `link`, `meta`,
-///   `noframes`, `noscript`, `script`, `style`, `template` and `title`), where the browser closes the
-///   head,
-/// * a `<![CDATA[` section, whose end cannot be told without tracking foreign content,
-/// * a tag starting past the first [`DOCUMENT_CHARSET_SCAN_LIMIT`] bytes, unless every start tag
-///   since the `<head>` one is a `<meta>` or a `<title>`, with nothing but whitespace and comments
-///   between them: only within such a run can an `X-UA-Compatible` declaration still be honoured,
-/// * the first [`WALK_LIMIT`] bytes, past which nothing is looked at: the snippet goes at the best
-///   point found within them.
-///
-/// When the window ends before one of those, while more data may come, [`Placement::NeedMore`] is
-/// returned: within the run of `<meta>` and `<title>` tags, or within a `<meta>` tag starting in the
-/// first [`DOCUMENT_CHARSET_SCAN_LIMIT`] bytes, which could turn out to be one to stay behind. The
-/// outcome therefore never depends on where the window ends: called on any longer window of the same
-/// document, the walk would give the same answer.
-///
-/// The character encoding declaration is also what keeps the snippet behind a raw text element
-/// (`<script>`, `<title>`…) or an inert one (`<noscript>`, `<template>`) holding one within the first
-/// [`DOCUMENT_CHARSET_SCAN_LIMIT`] bytes: the encoding prescan reads the raw bytes and honours a
-/// declaration written there, while the snippet can go within neither. And should the first
-/// declaration within those bytes follow the point where the walk stops, out of the head, or within
-/// a tag or an element that does not end within the window, there is no point to inject at that
-/// would not push it further into the document: injection is declined.
-///
-/// The snippet goes *after* a `<meta http-equiv="content-security-policy">` the walk reaches: a
-/// meta-delivered policy only governs what the parser sees after it, so injecting ahead of one
-/// would exempt the snippet from a control the site wrote. This is opportunistic: nothing more is
-/// held back to look for one, and one past where the walk stops is not seen. A policy delivered by
-/// response header applies regardless of position and is the common case.
+/// Drives the exact same unified [`Tokenizer`] as [`HeadScanner`], placing the snippet after the
+/// last `<meta>` declaring character encoding, `X-UA-Compatible`, or `Content-Security-Policy`
+/// within the head walk, while never pushing an encoding declaration out of the prescan window.
 pub(super) fn find_injection_point(window: &[u8], head_end: usize, complete: bool) -> Placement {
     let window = &window[..window.len().min(WALK_LIMIT)];
-    // What follows the window may change the outcome only if it can come, and be walked.
     let more = !complete && window.len() < WALK_LIMIT;
     debug_assert!(complete || window.len() >= DOCUMENT_CHARSET_SCAN_LIMIT);
     let charset_window = &window[..window.len().min(DOCUMENT_CHARSET_SCAN_LIMIT)];
-    // A declaration the prescan honours, within the given range of the window: only the first
-    // DOCUMENT_CHARSET_SCAN_LIMIT bytes count.
     let declares_within = |start: usize, end: usize| {
         let end = end.min(charset_window.len());
         return contains_encoding_declaration(&charset_window[start.min(end)..end]);
     };
 
     let mut point = head_end;
-    // The prescan stops at the first declaration it resolves, so once one lies behind the point the
-    // ones that follow no longer matter.
     let mut declared = contains_encoding_declaration(&window[..head_end]);
-    // Whether every start tag since the `<head>` one is a `<meta>` or a `<title>`, with no text but
-    // whitespace between them.
     let mut leading = true;
-    let mut offset = head_end;
+    // When skipping a raw-text element (`<script>`, `<title>`, `<style>`, `<noframes>`,
+    // `<noscript>`) or `<template>` directly inside `<head>`: `(tag_start, content_start)`.
+    let mut open_element: Option<(usize, usize)> = None;
+    let mut stop: Option<usize> = None;
 
-    let stop = loop {
-        let markup = next_markup(window, offset);
-        // Text closes the head: the walk ends at any but whitespace.
-        let text_end = match markup {
-            Markup::None => window.len(),
-            Markup::Unfinished(start) | Markup::CdataSection(start) => start,
-            Markup::Tag { start, .. } => start,
-        };
-        // Markup ends the text, and so a character reference it ends in, as the end of the
-        // document does: only one the window ends within may be told by more of it.
-        if holds_text(&window[offset..text_end], more && text_end == window.len()) {
-            break offset;
-        }
-        let (closing, name, tag_start, tag_end) = match markup {
-            Markup::None if more && leading => return Placement::NeedMore,
-            Markup::None => break window.len(),
-            Markup::Unfinished(start) => {
-                let walked = leading || start < DOCUMENT_CHARSET_SCAN_LIMIT;
-                if more && walked && (leading || could_be_meta(&window[start + 1..])) {
-                    return Placement::NeedMore;
+    let mut tokenizer = Tokenizer::new(head_end, false, true);
+    tokenizer.feed(&window[head_end..], |tok, event| {
+        // While inside a top-level raw-text or template element, wait for it to close.
+        if let Some((elem_tag_start, elem_content_start)) = open_element {
+            match event {
+                TokenEvent::RawTextEnd { end } if tok.template_depth == 0 => {
+                    if declares_within(elem_content_start, end) {
+                        declared = true;
+                        point = end;
+                    }
+                    open_element = None;
                 }
-                break start;
+                TokenEvent::EndTag {
+                    end,
+                    tag: TagClass::Template,
+                    ..
+                } if tok.template_depth == 0 => {
+                    if declares_within(elem_content_start, end) {
+                        declared = true;
+                        point = end;
+                    }
+                    open_element = None;
+                }
+                TokenEvent::Cdata { .. } => {
+                    stop = Some(elem_tag_start);
+                    return ScanControl::Break;
+                }
+                TokenEvent::StartTagEnd {
+                    tag: TagClass::Plaintext,
+                    ..
+                } => {
+                    stop = Some(elem_tag_start);
+                    return ScanControl::Break;
+                }
+                TokenEvent::StartTagEnd {
+                    tag: TagClass::Foreign,
+                    self_closing: false,
+                    ..
+                } => {
+                    stop = Some(elem_tag_start);
+                    return ScanControl::Break;
+                }
+                _ => {}
             }
-            Markup::CdataSection(start) => break start,
-            Markup::Tag {
-                closing,
-                name,
+            return ScanControl::Continue;
+        }
+
+        match event {
+            TokenEvent::Text { at } => {
+                stop = Some(at);
+                return ScanControl::Break;
+            }
+            TokenEvent::Cdata { start } => {
+                stop = Some(start);
+                return ScanControl::Break;
+            }
+            TokenEvent::EndTag { start, tag, .. } => {
+                if decide_head_walk_end_tag(
+                    tag,
+                    start as u64,
+                    DOCUMENT_CHARSET_SCAN_LIMIT as u64,
+                    leading,
+                ) {
+                    stop = Some(start);
+                    return ScanControl::Break;
+                }
+            }
+            TokenEvent::StartTagEnd {
                 start,
                 end,
-            } => (closing, name, start, end),
-        };
-
-        if tag_start >= DOCUMENT_CHARSET_SCAN_LIMIT && !leading {
-            break tag_start;
-        }
-
-        if closing {
-            // The `in head` insertion mode closes the head on these end tags, and ignores the others.
-            if [b"head".as_slice(), b"body", b"html", b"br"]
-                .iter()
-                .any(|closes_head| return compare_case_insensitive(name, closes_head))
-            {
-                break tag_start;
-            }
-            offset = tag_end;
-            continue;
-        }
-
-        // The `in head` insertion mode ignores a `<head>` start tag, and merges an `<html>` one into
-        // the root element: neither ends the head.
-        if compare_case_insensitive(name, b"head") || compare_case_insensitive(name, b"html") {
-            offset = tag_end;
-            continue;
-        }
-
-        let tag_name = parse_tag_name(name);
-        if !matches!(tag_name, Some(TagName::Meta | TagName::RawText(b"title"))) {
-            leading = false;
-            if tag_start >= DOCUMENT_CHARSET_SCAN_LIMIT {
-                break tag_start;
-            }
-        }
-
-        match tag_name {
-            Some(TagName::Meta) => {
-                let kind = meta_kind(&window[tag_start..tag_end]);
-                declared |= kind == MetaKind::Encoding;
-                if kind != MetaKind::Other {
-                    point = tag_end;
-                }
-                offset = tag_end;
-            }
-            Some(TagName::RawText(element) | TagName::Inert(element))
-                if is_allowed_in_head(element) =>
-            {
-                // The snippet can go within neither: in a raw text element it would be text rather
-                // than markup, and in an inert one it would never run.
-                let Some(element_end) = find_element_end(window, tag_end, element) else {
-                    // Where it ends matters if it is a `<title>` within the run, or if the content
-                    // seen so far holds a declaration: the point would move past the element.
-                    if more && (leading || declares_within(tag_end, window.len())) {
-                        return Placement::NeedMore;
+                tag,
+                is_title,
+                is_raw_text,
+                ..
+            } => match decide_head_walk_start_tag(
+                tag,
+                is_title,
+                is_raw_text,
+                start as u64,
+                DOCUMENT_CHARSET_SCAN_LIMIT as u64,
+                leading,
+            ) {
+                HeadWalkAction::Ignore => return ScanControl::Continue,
+                HeadWalkAction::CheckMeta => {
+                    let kind = meta_kind(&window[start..end]);
+                    declared |= kind == MetaKind::Encoding;
+                    if kind != MetaKind::Other {
+                        point = end;
                     }
-                    break tag_start;
-                };
-                if declares_within(tag_end, element_end) {
-                    declared = true;
-                    point = element_end;
                 }
-                offset = element_end;
+                HeadWalkAction::EnterOpenElement => {
+                    if !is_title {
+                        leading = false;
+                    }
+                    open_element = Some((start, end));
+                }
+                HeadWalkAction::ContinueNonLeading => {
+                    leading = false;
+                }
+                HeadWalkAction::Stop => {
+                    stop = Some(start);
+                    return ScanControl::Break;
+                }
+            },
+            TokenEvent::FreeMarkupEnd { .. }
+            | TokenEvent::StartTagName { .. }
+            | TokenEvent::RawTextEnd { .. } => {}
+        }
+        return ScanControl::Continue;
+    });
+
+    let stop = match stop {
+        Some(stop) => stop,
+        None => {
+            if let Some((elem_tag_start, elem_content_start)) = open_element {
+                if more && (leading || declares_within(elem_content_start, window.len())) {
+                    return Placement::NeedMore;
+                }
+                elem_tag_start
+            } else {
+                match tokenizer.state {
+                    TokenizerState::Data => {
+                        if more && leading {
+                            return Placement::NeedMore;
+                        }
+                        window.len()
+                    }
+                    TokenizerState::CharacterReference { name, length } => {
+                        if more {
+                            if leading {
+                                return Placement::NeedMore;
+                            }
+                            window.len()
+                        } else if !is_whitespace_reference(&name[..length], false) {
+                            tokenizer.markup_start
+                        } else {
+                            window.len()
+                        }
+                    }
+                    TokenizerState::TagOpen
+                    | TokenizerState::EndTagOpen
+                    | TokenizerState::Tag { .. }
+                    | TokenizerState::MarkupDeclarationOpen { .. }
+                    | TokenizerState::Comment(_)
+                    | TokenizerState::BogusComment => {
+                        let start = tokenizer.markup_start;
+                        let walked = leading || start < DOCUMENT_CHARSET_SCAN_LIMIT;
+                        if more && walked && (leading || tokenizer.could_be_meta_start_tag()) {
+                            return Placement::NeedMore;
+                        }
+                        start
+                    }
+                    TokenizerState::RawText { .. } | TokenizerState::Plaintext => window.len(),
+                }
             }
-            _ if is_allowed_in_head(name) => offset = tag_end,
-            _ => break tag_start,
         }
     };
 
@@ -190,635 +1538,27 @@ pub(super) fn find_injection_point(window: &[u8], head_end: usize, complete: boo
     return Placement::At(point);
 }
 
-/// Returns whether `input`, what [`next_markup`] skipped on its way to the next tag, holds text other
-/// than whitespace, rather than only comments, doctypes and bogus comments. `open` tells more data
-/// may follow `input`, rather than markup or the end of the document.
-fn holds_text(input: &[u8], open: bool) -> bool {
-    let mut i = 0;
-    loop {
-        while i < input.len() && input[i].is_ascii_whitespace() {
-            i += 1;
+/// Whether the character reference whose name follows the `&`, ended by a `;` when `terminated`,
+/// decodes to whitespace: a numeric one to a tab, a line feed, a form feed, a carriage return or a
+/// space (its `;` optional, as the parser has it), or `&Tab;` or `&NewLine;`.
+fn is_whitespace_reference(name: &[u8], terminated: bool) -> bool {
+    let number = match name {
+        [b'#', b'x' | b'X', digits @ ..] if !digits.is_empty() => {
+            digits.iter().try_fold(0u32, |n, &b| {
+                return n.checked_mul(16)?.checked_add((b as char).to_digit(16)?);
+            })
         }
-        if i == input.len() {
-            return false;
-        }
-        // Whatever `next_markup` skipped ends within `input`.
-        let end = match input[i] {
-            b'<' if input[i..].starts_with(b"<!--") => find_comment_end(input, i),
-            b'<' if ends_at_first_greater_than(&input[i + 1..]) => find_bogus_comment_end(input, i),
-            // A character reference to whitespace is whitespace. One the input ends within is
-            // not text yet, while more of it may come to tell.
-            b'&' => {
-                let name = &input[i + 1..];
-                let length = name
-                    .iter()
-                    .enumerate()
-                    .take_while(|&(index, &byte)| {
-                        return byte.is_ascii_alphanumeric() || (index == 0 && byte == b'#');
-                    })
-                    .count();
-                if i + 1 + length == input.len() && open {
-                    return false;
-                }
-                let terminated = name.get(length) == Some(&b';');
-                if !is_whitespace_reference(&name[..length], terminated) {
-                    return true;
-                }
-                Some(i + 1 + length + usize::from(terminated))
-            }
-            // A stray `<` is text as well.
-            _ => return true,
-        };
-        match end {
-            Some(end) => i = end,
-            None => return false,
-        }
-    }
-}
-
-/// Returns whether `rest`, the bytes just after the `<` of markup the window ends within, may be the
-/// start of a `<meta>` tag.
-fn could_be_meta(rest: &[u8]) -> bool {
-    if rest.len() <= b"meta".len() {
-        return compare_case_insensitive(rest, &b"meta"[..rest.len()]);
-    }
-    return is_tag_named(rest, false, b"meta");
-}
-
-/// Returns whether the start tag named `name` is one the head can hold. Any other closes the head,
-/// as the tree builder does in the `in head` insertion mode.
-fn is_allowed_in_head(name: &[u8]) -> bool {
-    return [
-        b"base".as_slice(),
-        b"basefont",
-        b"bgsound",
-        b"link",
-        b"meta",
-        b"noframes",
-        b"noscript",
-        b"script",
-        b"style",
-        b"template",
-        b"title",
-    ]
-    .iter()
-    .any(|allowed| return compare_case_insensitive(name, allowed));
-}
-
-/// The next piece of markup [`next_markup`] finds. Comments, doctypes and bogus comments are
-/// skipped rather than reported.
-enum Markup<'a> {
-    /// There is no markup left.
-    None,
-    /// Markup that starts at the index, but does not end within the input.
-    Unfinished(usize),
-    /// A `<![CDATA[` section starting at the index.
-    CdataSection(usize),
-    /// A start or end tag, from its `<` at `start` to just past its `>` at `end`.
-    Tag {
-        closing: bool,
-        name: &'a [u8],
-        start: usize,
-        end: usize,
-    },
-}
-
-/// Returns the next tag starting at or after `offset` in `input`, skipping text, comments, doctypes
-/// and bogus comments.
-fn next_markup(input: &[u8], offset: usize) -> Markup<'_> {
-    let mut i = offset;
-
-    while i < input.len() {
-        match memchr(b'<', &input[i..]) {
-            Some(text) => i += text,
-            None => return Markup::None,
-        }
-
-        // The content of a comment is not markup either, and the encoding prescan skips it too.
-        if input[i..].starts_with(b"<!--") {
-            match find_comment_end(input, i) {
-                Some(end) => i = end,
-                None => return Markup::Unfinished(i),
-            }
-            continue;
-        }
-
-        // A `<![CDATA[` section runs to `]]>` within `svg` or `math` content and is a bogus comment
-        // ending at the first `>` anywhere else. Telling the two apart means tracking foreign
-        // content, and guessing wrong would either inject into CDATA text, where the snippet would
-        // never run, or skip real markup. Hand it to the caller, which stops there.
-        if input[i..].starts_with(b"<![CDATA[") {
-            return Markup::CdataSection(i);
-        }
-
-        let tag_start = i;
-        let rest = &input[tag_start + 1..];
-
-        // A `<` ending the input may start a tag as much as text: what follows tells.
-        if rest.is_empty() {
-            return Markup::Unfinished(tag_start);
-        }
-
-        // A doctype or a bogus comment holds no attribute value a `>` could hide in, so it ends at
-        // the very next `>` rather than at the one `find_tag_close` looks for.
-        if ends_at_first_greater_than(rest) {
-            match find_bogus_comment_end(input, tag_start) {
-                Some(end) => i = end,
-                None => return Markup::Unfinished(tag_start),
-            }
-            continue;
-        }
-
-        if !starts_markup(rest) {
-            // A stray `<`, as in `a < b`, is text rather than the start of a tag.
-            i += 1;
-            continue;
-        }
-
-        let Some(tag_close) = find_tag_close(rest) else {
-            return Markup::Unfinished(tag_start);
-        };
-        let closing = rest[0] == b'/';
-        let name = &rest[usize::from(closing)..];
-        // The tag is closed, so its name ends at the latest at the `>`.
-        let name_end = find_tag_name_end(name).unwrap_or(name.len());
-
-        return Markup::Tag {
-            closing,
-            name: &name[..name_end],
-            start: tag_start,
-            end: tag_start + tag_close + 2,
-        };
-    }
-
-    return Markup::None;
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum TagName {
-    Meta,
-    /// An element whose content is text rather than markup (`script`, `style`, `title`,
-    /// `textarea`, `iframe`, `xmp`), holding its lower case name. The snippet cannot go within such
-    /// content, while the encoding prescan still honours a declaration written there.
-    RawText(&'static [u8]),
-    /// An element whose content is inert (`noscript` with scripting enabled, `noframes`, `noembed`,
-    /// `template`), holding its lower case name. A script injected within one would never run,
-    /// while the encoding prescan still honours a declaration written there.
-    Inert(&'static [u8]),
-    /// `plaintext`, which switches the tokenizer to a state it never leaves: everything that follows
-    /// the tag is text, and no closing tag can end it.
-    Plaintext,
-}
-
-/// The state script content can be in. A `<!--` written in a script opens the escaped state, a
-/// `<script` tag written while escaped the double escaped one, and a `-->` returns to plain script
-/// data from either.
-///
-/// Only `script` has these states: a `<!--` written in a `title` or a `style` is plain text.
-#[derive(PartialEq, Eq)]
-enum ScriptState {
-    Data,
-    Escaped,
-    DoubleEscaped,
-}
-
-/// Returns the index just past the closing tag of the raw text element named `name` whose content
-/// starts at `content_start`, or `None` if the element is never closed within `input`.
-///
-/// A `</script>` read while the script is double escaped, as in `<script><!--<script></script>`, only
-/// leaves that state: the element stays open, and the script source goes on past it.
-fn find_raw_text_end(input: &[u8], content_start: usize, name: &[u8]) -> Option<usize> {
-    let script = name == b"script";
-    let mut state = ScriptState::Data;
-    let mut i = content_start;
-
-    while i < input.len() {
-        if script {
-            if state == ScriptState::Data && input[i..].starts_with(b"<!--") {
-                // Resume from the dashes: they are also the ones that end `<!-->` and `<!--->`.
-                state = ScriptState::Escaped;
-                i += b"<!".len();
-                continue;
-            }
-            if state != ScriptState::Data && input[i..].starts_with(b"-->") {
-                state = ScriptState::Data;
-                i += b"-->".len();
-                continue;
-            }
-        }
-
-        if input[i] != b'<' {
-            // Only a `<` matters past here, and in a script a `-` as well, which the checks above
-            // look at.
-            let next = match script {
-                true => memchr2(b'<', b'-', &input[i + 1..]),
-                false => memchr(b'<', &input[i + 1..]),
-            };
-            i = next.map_or(input.len(), |next| return i + 1 + next);
-            continue;
-        }
-
-        let rest = &input[i + 1..];
-
-        if state == ScriptState::Escaped && is_tag_named(rest, false, b"script") {
-            state = ScriptState::DoubleEscaped;
-            i += 1;
-            continue;
-        }
-
-        if is_tag_named(rest, true, name) {
-            if state == ScriptState::DoubleEscaped {
-                state = ScriptState::Escaped;
-                i += 1;
-                continue;
-            }
-            return Some(i + find_tag_close(rest)? + 2);
-        }
-
-        i += 1;
-    }
-
-    return None;
-}
-
-/// Returns the index just past the closing tag of the raw text or inert element named `name` whose
-/// content starts at `content_start`, or `None` if the element is never closed within `input`.
-fn find_element_end(input: &[u8], content_start: usize, name: &[u8]) -> Option<usize> {
-    // Every element handled here but `template` holds raw text — `noscript` does when scripting is
-    // enabled — so they cannot nest and the first matching closing tag ends them, wherever it
-    // appears.
-    if name != b"template" {
-        return find_raw_text_end(input, content_start, name);
-    }
-
-    // `template` content is markup: its closing tags have to be paired, and a literal `</template>`
-    // written within an attribute value, a comment or a raw text element closes nothing.
-    let mut depth = 1usize;
-    let mut i = content_start;
-
-    while i < input.len() {
-        i += memchr(b'<', &input[i..])?;
-
-        // A `</template>` written within a comment closes nothing, so the comment has to be skipped
-        // through its own `-->` terminator rather than through the first `>` it holds.
-        if input[i..].starts_with(b"<!--") {
-            i = find_comment_end(input, i)?;
-            continue;
-        }
-
-        // A CDATA section cannot be told from a bogus comment without tracking foreign content, and
-        // the two end in different places, so where the template ends cannot be told either.
-        if input[i..].starts_with(b"<![CDATA[") {
-            return None;
-        }
-
-        let rest = &input[i + 1..];
-
-        // A `</template>` written in a doctype or a bogus comment closes nothing either, and those
-        // end at the very next `>`, quoted or not.
-        if ends_at_first_greater_than(rest) {
-            i = find_bogus_comment_end(input, i)?;
-            continue;
-        }
-
-        if !starts_markup(rest) {
-            // A stray `<`, as in `a < b`, is text rather than the start of a tag.
-            i += 1;
-            continue;
-        }
-
-        // Skipping the whole tag, rather than a single byte, is what keeps a `</template>` written
-        // within one of its attribute values from being mistaken for the closing tag.
-        let tag_end = i + find_tag_close(rest)? + 2;
-
-        if is_tag_named(rest, true, name) {
-            depth -= 1;
-            if depth == 0 {
-                return Some(tag_end);
-            }
-            i = tag_end;
-        } else if is_tag_named(rest, false, name) {
-            depth += 1;
-            i = tag_end;
-        } else {
-            // The content of a raw text element is not markup either. `noscript`, `noframes` and
-            // `noembed` hold raw text as well, so a `</template>` written in one of them closes
-            // nothing and must not end the scan.
-            let name_end = find_tag_name_end(rest)?;
-            i = match parse_tag_name(&rest[..name_end]) {
-                Some(TagName::RawText(raw_text_name)) => {
-                    find_raw_text_end(input, tag_end, raw_text_name)?
-                }
-                Some(TagName::Inert(inert_name)) if inert_name != b"template" => {
-                    find_raw_text_end(input, tag_end, inert_name)?
-                }
-                // Everything past a `plaintext` tag is text, so the closing tag never comes.
-                Some(TagName::Plaintext) => return None,
-                _ => tag_end,
-            };
-        }
-    }
-
-    return None;
-}
-
-/// Returns the index just past the `-->` or `--!>` closing the comment whose `<!--` starts at
-/// `start`, or `None` if the comment is never closed within `input`.
-///
-/// The `-->` may reuse the dashes of the opening `<!--`, which is what ends the empty comments
-/// `<!-->` and `<!--->`; the encoding prescan reads it the same way, as the `>` it looks for only has
-/// to be preceded by two dashes.
-///
-/// The `--!>` form cannot reuse them: `<!--!>` and `<!---!>` are unterminated comments, so its dashes
-/// have to fall within the comment content. The prescan does not know that form at all, but ending
-/// the comment at the earlier of the two terminators only ever keeps the snippet behind more of the
-/// document, never less.
-fn find_comment_end(input: &[u8], start: usize) -> Option<usize> {
-    let content_start = start + b"<!--".len();
-    let mut i = start + b"<!".len();
-
-    // Both terminators start with a dash.
-    while let Some(dash) = memchr(b'-', &input[i..]) {
-        i += dash;
-        if input[i..].starts_with(b"-->") {
-            return Some(i + b"-->".len());
-        }
-        if i >= content_start && input[i..].starts_with(b"--!>") {
-            return Some(i + b"--!>".len());
-        }
-        i += 1;
-    }
-
-    return None;
-}
-
-/// Returns the index at which the tag name starting `rest`, the bytes just after a `<` character,
-/// ends, or `None` if it does not end within `rest`.
-///
-/// `/` delimits the name as whitespace and `>` do: browsers ignore the self-closing flag on a
-/// non-void element, so `<script/>` opens a script element like `<script>` does.
-fn find_tag_name_end(rest: &[u8]) -> Option<usize> {
-    return rest
-        .iter()
-        .position(|&b| return b.is_ascii_whitespace() || b == b'>' || b == b'/');
-}
-
-/// Returns whether `rest`, the bytes just after a `<` character, starts a tag, a comment or a
-/// declaration rather than plain text.
-fn starts_markup(rest: &[u8]) -> bool {
-    return match rest.first() {
-        Some(b'!' | b'?') => true,
-        Some(b'/') => rest.get(1).is_some_and(|b| return b.is_ascii_alphabetic()),
-        Some(byte) => byte.is_ascii_alphabetic(),
-        None => false,
+        [b'#', digits @ ..] if !digits.is_empty() => digits.iter().try_fold(0u32, |n, &b| {
+            return n.checked_mul(10)?.checked_add((b as char).to_digit(10)?);
+        }),
+        b"Tab" | b"NewLine" => return terminated,
+        _ => return false,
     };
-}
-
-/// Returns whether `rest`, the bytes just after a `<` character, starts markup that ends at the very
-/// next `>`: a doctype, or a bogus comment such as `<?x>`, `<!x>` or `</3>`.
-///
-/// Only a tag has attribute values a `>` can hide in, so those are the only ones whose end has to be
-/// looked for with [`find_tag_close`]. The tokenizer ends a bogus comment at the first `>` it reads,
-/// and so does the encoding prescan, which skips `<!`, `</` and `<?` up to the next `>`.
-fn ends_at_first_greater_than(rest: &[u8]) -> bool {
-    return match rest.first() {
-        Some(b'!' | b'?') => true,
-        Some(b'/') => !rest.get(1).is_some_and(|b| return b.is_ascii_alphabetic()),
-        _ => false,
-    };
-}
-
-/// Returns the index just past the `>` ending the markup that starts with the `<` at `start`, for the
-/// markup [`ends_at_first_greater_than`] describes, or `None` if there is no `>` within `input`.
-fn find_bogus_comment_end(input: &[u8], start: usize) -> Option<usize> {
-    return memchr(b'>', &input[start..]).map(|index| return start + index + 1);
-}
-
-/// Returns whether `rest`, the bytes just after a `<` character, starts an open (`closing` false) or
-/// close (`closing` true) tag for the element named `name`.
-///
-/// The name has to be followed by whitespace, `/` or `>`: `</scriptfoo>` does not close a `script`.
-fn is_tag_named(rest: &[u8], closing: bool, name: &[u8]) -> bool {
-    let start = if closing {
-        if rest.first() != Some(&b'/') {
-            return false;
-        }
-        1
-    } else {
-        0
-    };
-
-    return rest.len() > start + name.len()
-        && compare_case_insensitive(&rest[start..start + name.len()], name)
-        && matches!(
-            rest[start + name.len()],
-            b'>' | b'/' | b'\t' | b'\n' | b'\x0C' | b'\r' | b' '
-        );
-}
-
-/// Returns whether `content` holds a character encoding declaration.
-///
-/// Used to decide whether the snippet has to be kept behind an element or declined: the browser's
-/// encoding prescan reads the raw bytes, so it honours a declaration wherever it is nested.
-///
-/// A `<meta>` tag that `content` ends in the middle of counts as a declaration if the part of it
-/// that can be seen is one: the snippet is never placed before a declaration that more data might
-/// complete.
-pub(super) fn contains_encoding_declaration(content: &[u8]) -> bool {
-    // A declaration is a `<meta` tag, whose name has to be there in full: without one, walking the
-    // markup cannot find any.
-    if !holds_meta_tag(content) {
-        return false;
-    }
-    let mut offset = 0;
-
-    loop {
-        match next_markup(content, offset) {
-            Markup::None => return false,
-            Markup::Unfinished(start) => {
-                return is_tag_named(&content[start + 1..], false, b"meta")
-                    && has_encoding_attributes(&content[start..]);
-            }
-            // The prescan knows no CDATA section and reads what it holds as markup.
-            Markup::CdataSection(start) => offset = start + b"<![CDATA[".len(),
-            Markup::Tag {
-                closing: false,
-                name,
-                start,
-                end,
-            } if compare_case_insensitive(name, b"meta")
-                && has_encoding_attributes(&content[start..end]) =>
-            {
-                return true;
-            }
-            Markup::Tag { end, .. } => offset = end,
-        }
-    }
-}
-
-/// Whether `content` holds `<meta`, in any case, anywhere, markup or not: the cheap necessary
-/// condition for it to hold a `<meta>` tag. One pass over five shifted views without branches or
-/// early exit, which the compiler vectorizes, rather than a search stopping at every `<`.
-fn holds_meta_tag(content: &[u8]) -> bool {
-    let Some(positions) = content.len().checked_sub(b"<meta".len() - 1) else {
-        return false;
-    };
-    let view = |shift: usize| return &content[shift..shift + positions];
-    // ASCII letters only differ from their upper case by 0x20, and `<` is compared as is.
-    return view(0)
-        .iter()
-        .zip(view(1))
-        .zip(view(2))
-        .zip(view(3))
-        .zip(view(4))
-        .fold(false, |found, ((((&lt, &m), &e), &t), &a)| {
-            return found
-                | ((lt == b'<')
-                    & (m | 0x20 == b'm')
-                    & (e | 0x20 == b'e')
-                    & (t | 0x20 == b't')
-                    & (a | 0x20 == b'a'));
-        });
-}
-
-/// Where within a tag [`find_tag_close`] is reading, which is what decides whether a quote opens an
-/// attribute value.
-#[derive(Clone, Copy)]
-enum TagPosition {
-    /// The tag name, where an `=` is part of the name rather than the start of a value.
-    TagName,
-    /// Between two attributes, where an `=` starts an attribute name of its own.
-    BeforeAttributeName,
-    /// An attribute name, or the whitespace that may follow it before its `=`.
-    AttributeName,
-    /// Just past the `=` of an attribute, the one place a quote opens a quoted value.
-    BeforeAttributeValue,
-    /// An unquoted attribute value.
-    UnquotedAttributeValue,
-    /// A quoted attribute value, holding the quote that ends it.
-    QuotedAttributeValue(u8),
-}
-
-/// The bytes [`find_tag_close`] may change its position on: whitespace, `/`, `=`, quotes and `>`.
-/// Past the first byte of a name or an unquoted value, any other leaves the position as it is.
-const TAG_DELIMITERS: [bool; 256] = {
-    let mut table = [false; 256];
-    let delimiters = *b"\t\n\x0C\r /='\">";
-    let mut i = 0;
-    while i < delimiters.len() {
-        table[delimiters[i] as usize] = true;
-        i += 1;
-    }
-    table
-};
-
-fn find_tag_close(input: &[u8]) -> Option<usize> {
-    let mut position = TagPosition::TagName;
-    // The `/` of an end tag comes before its name, which a quote or an `=` is part of as much as of
-    // a start tag's: `</a="b>` ends at its `>`.
-    let name_start = usize::from(input.first() == Some(&b'/'));
-
-    let mut index = name_start;
-    while index < input.len() {
-        let byte = input[index];
-        position = match (position, byte) {
-            // Checked before `>`, which does not close the tag while within a quoted value: the
-            // whole value is skipped, up to its closing quote.
-            (TagPosition::QuotedAttributeValue(quote), _) => {
-                index += memchr(quote, &input[index..])?;
-                TagPosition::BeforeAttributeName
-            }
-
-            (_, b'>') => return Some(index),
-
-            (TagPosition::BeforeAttributeValue, b'"' | b'\'') => {
-                TagPosition::QuotedAttributeValue(byte)
-            }
-            (TagPosition::BeforeAttributeValue, byte) if byte.is_ascii_whitespace() => position,
-            (TagPosition::BeforeAttributeValue, _) => TagPosition::UnquotedAttributeValue,
-
-            (TagPosition::AttributeName, b'=') => TagPosition::BeforeAttributeValue,
-
-            // The `/` of a self-closing tag ends the name preceding it, leaving the next attribute
-            // to start, and so does one between attributes: in `<meta /="x>">` the `=` starts an
-            // attribute name and the quote is part of it. Written in an unquoted value, a `/` is
-            // part of the value.
-            (
-                TagPosition::TagName
-                | TagPosition::AttributeName
-                | TagPosition::BeforeAttributeName,
-                b'/',
-            ) => TagPosition::BeforeAttributeName,
-            // A value ends at the whitespace following it.
-            (TagPosition::TagName | TagPosition::UnquotedAttributeValue, byte)
-                if byte.is_ascii_whitespace() =>
-            {
-                TagPosition::BeforeAttributeName
-            }
-
-            (TagPosition::BeforeAttributeName, byte) if byte.is_ascii_whitespace() => position,
-            (TagPosition::BeforeAttributeName, _) => TagPosition::AttributeName,
-
-            _ => position,
-        };
-        index += 1;
-        // Within a name or an unquoted value, the bytes up to the next delimiter change nothing.
-        if matches!(
-            position,
-            TagPosition::TagName | TagPosition::AttributeName | TagPosition::UnquotedAttributeValue
-        ) {
-            while index < input.len() && !TAG_DELIMITERS[usize::from(input[index])] {
-                index += 1;
-            }
-        }
-    }
-
-    return None;
-}
-
-fn parse_tag_name(input: &[u8]) -> Option<TagName> {
-    if compare_case_insensitive(input, b"meta") {
-        return Some(TagName::Meta);
-    } else if compare_case_insensitive(input, b"script") {
-        return Some(TagName::RawText(b"script"));
-    } else if compare_case_insensitive(input, b"style") {
-        return Some(TagName::RawText(b"style"));
-    } else if compare_case_insensitive(input, b"title") {
-        return Some(TagName::RawText(b"title"));
-    } else if compare_case_insensitive(input, b"textarea") {
-        return Some(TagName::RawText(b"textarea"));
-    } else if compare_case_insensitive(input, b"iframe") {
-        return Some(TagName::RawText(b"iframe"));
-    } else if compare_case_insensitive(input, b"xmp") {
-        return Some(TagName::RawText(b"xmp"));
-    } else if compare_case_insensitive(input, b"plaintext") {
-        return Some(TagName::Plaintext);
-    } else if compare_case_insensitive(input, b"noscript") {
-        return Some(TagName::Inert(b"noscript"));
-    } else if compare_case_insensitive(input, b"noframes") {
-        return Some(TagName::Inert(b"noframes"));
-    } else if compare_case_insensitive(input, b"noembed") {
-        return Some(TagName::Inert(b"noembed"));
-    } else if compare_case_insensitive(input, b"template") {
-        return Some(TagName::Inert(b"template"));
-    } else {
-        return None;
-    }
-}
-
-pub(super) fn compare_case_insensitive(a: &[u8], b_lower_case: &[u8]) -> bool {
-    if a.len() != b_lower_case.len() {
-        return false;
-    }
-    return a
-        .iter()
-        .zip(b_lower_case)
-        .all(|(a, &b_lower_case)| return a.to_ascii_lowercase() == b_lower_case);
+    return matches!(number, Some(0x09 | 0x0A | 0x0C | 0x0D | 0x20));
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::head_open_tag::HeadOpenTagLocator;
     use super::*;
     use alloc::string::String;
     use alloc::vec::Vec;
@@ -1837,7 +2577,7 @@ mod tests {
     fn test_injector(input: &str, expected: &str) {
         let mut input_bytes: Vec<u8> = input.as_bytes().to_vec();
         // Only a `<head>` tag is walked from: where the head closes without one is the injector's.
-        let head = HeadOpenTagLocator::new()
+        let head = HeadScanner::new()
             .scan(&input_bytes)
             .filter(|head| return !head.breaks);
         if let Some(Placement::At(index)) =
@@ -1847,5 +2587,287 @@ mod tests {
         }
         let result = String::from_utf8(input_bytes).expect("Valid UTF-8");
         assert_eq!(result, expected);
+    }
+}
+
+#[cfg(test)]
+mod scanner_tests {
+    use super::*;
+    use alloc::format;
+    use alloc::vec::Vec;
+    use pretty_assertions::assert_eq;
+
+    /// Scans `chunks` and returns the offset of the `<head>` tag, from its `<` to past its `>`.
+    fn locate(chunks: &[&[u8]]) -> Option<(usize, usize)> {
+        let mut locator = HeadScanner::new();
+        let mut offset = 0;
+        for chunk in chunks {
+            if let Some(head) = locator.scan(chunk) {
+                // Where the head closes without a `<head>` tag is checked by `locate_break`.
+                return (!head.breaks).then_some((head.start, offset + head.end));
+            }
+            offset += chunk.len();
+        }
+        return None;
+    }
+
+    /// Same as [`locate`] for a single chunk, and checks every split into two chunks gives the same.
+    fn find(input: &str) -> Option<(usize, usize)> {
+        let input = input.as_bytes();
+        let expected = locate(&[input]);
+        for split in 0..=input.len() {
+            let (first, second) = input.split_at(split);
+            assert_eq!(locate(&[first, second]), expected, "split at {}", split);
+        }
+        let bytes: Vec<&[u8]> = input.chunks(1).collect();
+        assert_eq!(locate(&bytes), expected, "one byte at a time");
+        return expected;
+    }
+
+    #[test]
+    fn basic() {
+        assert_eq!(find("<head>"), Some((0, 6)));
+        assert_eq!(find(" \n<head>def"), Some((2, 8)));
+        assert_eq!(find("<html><HeAd lang=en>"), Some((6, 20)));
+        assert_eq!(find("<head/>"), Some((0, 7)));
+        assert_eq!(find("<head\n>"), Some((0, 7)));
+    }
+
+    #[test]
+    fn other_tags() {
+        assert_eq!(find("<header><heads><hea><h ead>"), None);
+        // The `before head` insertion mode opens the head on a `</head>` tag, which then closes
+        // it: no `<head>` tag counts past it.
+        assert_eq!(find("</head><head>"), None);
+        // A stray `<` is text, which starts the body.
+        assert_eq!(find("< head><head>"), None);
+        assert_eq!(find("<<head>"), None);
+    }
+
+    #[test]
+    fn attribute_values() {
+        assert_eq!(find("<html a='<head>'><head>"), Some((17, 23)));
+        assert_eq!(find("<head a='>'>"), Some((0, 12)));
+        assert_eq!(find("<head a = \">\">"), Some((0, 14)));
+        // A quote opens a value only right after an `=`.
+        assert_eq!(find("<head '>"), Some((0, 8)));
+        assert_eq!(find("<head a=b'>"), Some((0, 11)));
+        // A `/` is part of an unquoted value, so the quote that follows it is too.
+        assert_eq!(find("<head a=b/c='>"), Some((0, 14)));
+        // End tags have attributes too.
+        assert_eq!(find("</p a='<head>'><head>"), Some((15, 21)));
+    }
+
+    #[test]
+    fn comments() {
+        assert_eq!(find("<!-- <head> --><head>"), Some((15, 21)));
+        assert_eq!(find("<!-- > <head> --><head>"), Some((17, 23)));
+        assert_eq!(find("<!--><head>"), Some((5, 11)));
+        assert_eq!(find("<!---><head>"), Some((6, 12)));
+        assert_eq!(find("<!-- --!><head>"), Some((9, 15)));
+        assert_eq!(find("<!----!><head>"), Some((8, 14)));
+        assert_eq!(find("<!--!><head>"), None);
+        assert_eq!(find("<!---!><head>"), None);
+        assert_eq!(find("<!-- --!-><head>"), None);
+        assert_eq!(find("<!-- <head>"), None);
+    }
+
+    #[test]
+    fn bogus_comments_and_doctype() {
+        assert_eq!(find("<!DOCTYPE html><head>"), Some((15, 21)));
+        assert_eq!(find("<!DOCTYPE html SYSTEM \"><head>"), Some((24, 30)));
+        assert_eq!(find("<?xml '><head>"), Some((8, 14)));
+        assert_eq!(find("<!x <head>"), None);
+        assert_eq!(find("</3 <head>"), None);
+        assert_eq!(find("</><head>"), Some((3, 9)));
+        // Out of foreign content, a CDATA section is a bogus comment, which the first `>` ends:
+        // what follows it is text here, which starts the body.
+        assert_eq!(find("<![CDATA[<head>]]>"), None);
+        assert_eq!(find("<![CDATA[x]]><head>"), Some((13, 19)));
+        assert_eq!(
+            find("<svg><text><![CDATA[><head>x]]></text></svg><head>"),
+            None
+        );
+        // Anything else is a bogus comment.
+        assert_eq!(find("<![CDATAx><head>"), Some((10, 16)));
+        assert_eq!(find("<![cdata[><head>"), Some((10, 16)));
+        assert_eq!(find("<![><head>"), Some((4, 10)));
+    }
+
+    #[test]
+    fn raw_text_elements() {
+        assert_eq!(find("<script>'<head>'</script><head>"), Some((25, 31)));
+        assert_eq!(find("<SCRIPT>'<head>'</Script ><head>"), Some((26, 32)));
+        assert_eq!(
+            find("<script></scriptx><head></script><head>"),
+            Some((33, 39))
+        );
+        assert_eq!(find("<script a='>'></script><head>"), Some((23, 29)));
+        assert_eq!(find("<script>x</script a='>'><head>"), Some((24, 30)));
+        assert_eq!(find("<script/><head></script><head>"), Some((24, 30)));
+        assert_eq!(find("<title><head></title><head>"), Some((21, 27)));
+        assert_eq!(find("<style><head></style><head>"), Some((21, 27)));
+        assert_eq!(find("<noscript><head></noscript><head>"), Some((27, 33)));
+        // Its content is text, but a `<textarea>` is body content: no `<head>` counts past it.
+        assert_eq!(find("<textarea><head></textarea><head>"), None);
+        assert_eq!(find("<script><head>"), None);
+        assert_eq!(find("<plaintext></plaintext><head>"), None);
+        // Template content is inert: a `<head>` tag in one is not the head, nor does text or body
+        // content in one end the search.
+        assert_eq!(find("<template><head>"), None);
+        assert_eq!(
+            find("<template><head><div>x</div></template><head>"),
+            Some((39, 45))
+        );
+        assert_eq!(
+            find("<template><template></template><head></template><head>"),
+            Some((48, 54))
+        );
+    }
+
+    #[test]
+    fn escaped_script_content() {
+        assert_eq!(
+            find("<script><!--<script></script><head></script><head>"),
+            Some((44, 50))
+        );
+        assert_eq!(
+            find("<script><!--<script>--></script><head>"),
+            Some((32, 38))
+        );
+        assert_eq!(find("<script><!--</script><head>"), Some((21, 27)));
+        assert_eq!(find("<script><!--></script><head>"), Some((22, 28)));
+    }
+
+    #[test]
+    fn html_evidence() {
+        let mut locator = HeadScanner::new();
+        locator.scan(b"<!-- <html> --><link><meta");
+        assert_eq!(locator.html_evidence(), None);
+        assert_eq!(locator.pending_tag_start(), Some(21));
+        locator.scan(b" charset=utf-8><html>");
+        assert_eq!(locator.html_evidence(), Some(21));
+        assert_eq!(locator.pending_tag_start(), None);
+
+        let mut locator = HeadScanner::new();
+        locator.scan(b"<script><html></script><HTML");
+        assert_eq!(locator.html_evidence(), None);
+        locator.scan(b">");
+        assert_eq!(locator.html_evidence(), Some(23));
+
+        let mut locator = HeadScanner::new();
+        locator.scan(b"<metadata><htmlx></html>");
+        assert_eq!(locator.html_evidence(), None);
+    }
+
+    #[test]
+    fn pending_head_tag() {
+        let mut locator = HeadScanner::new();
+        locator.scan(b"\n\n<head");
+        assert_eq!(locator.pending_tag_start(), Some(2));
+        locator.scan(b" a='>");
+        assert_eq!(locator.pending_tag_start(), Some(2));
+        assert_eq!(
+            locator.scan(b"'>x"),
+            Some(HeadPoint {
+                start: 2,
+                end: 2,
+                breaks: false
+            })
+        );
+        // Only the first one is ever returned.
+        assert_eq!(locator.scan(b"<head>"), None);
+
+        let mut locator = HeadScanner::new();
+        locator.scan(b"<div");
+        assert_eq!(locator.pending_tag_start(), Some(0));
+        locator.scan(b" ");
+        assert_eq!(locator.pending_tag_start(), None);
+    }
+
+    /// Scans `input` whole, one byte at a time and split in two everywhere, looking for `target`,
+    /// and returns where the head closes without it, if that is what is found.
+    fn locate_break(target: Strategy, input: &str) -> Option<usize> {
+        let scan = |chunks: &[&[u8]]| {
+            let mut locator = HeadScanner::with_strategy(target);
+            for chunk in chunks {
+                if let Some(head) = locator.scan(chunk) {
+                    return head.breaks.then_some(head.start);
+                }
+            }
+            return None;
+        };
+        let input = input.as_bytes();
+        let expected = scan(&[input]);
+        for split in 0..=input.len() {
+            let (first, second) = input.split_at(split);
+            assert_eq!(scan(&[first, second]), expected, "split at {}", split);
+        }
+        let bytes: Vec<&[u8]> = input.chunks(1).collect();
+        assert_eq!(scan(&bytes), expected, "one byte at a time");
+        return expected;
+    }
+
+    #[test]
+    fn where_the_head_closes() {
+        for target in [Strategy::HeadOpenTag, Strategy::HeadCloseTag] {
+            // Body content, text and these end tags, once the document looks like one.
+            assert_eq!(locate_break(target, "<html><img src=a>"), Some(6));
+            assert_eq!(locate_break(target, "<!DOCTYPE html>\n x"), Some(17));
+            assert_eq!(locate_break(target, "<html>&nbsp;"), Some(6));
+            assert_eq!(locate_break(target, "<html></body>"), Some(6));
+            assert_eq!(
+                locate_break(target, "<html><averyveryverylongname>"),
+                Some(6)
+            );
+            // Not in a fragment, nor before a lone `<meta>`.
+            assert_eq!(locate_break(target, "<div>x</div>"), None);
+            assert_eq!(locate_break(target, "<meta name=a><div>"), None);
+            // Within the body, before an `<html>` or `<body>` tag, and not past foreign content.
+            assert_eq!(locate_break(target, "<br>Notice<br><html>"), Some(14));
+            assert_eq!(locate_break(target, "<br><head><body>"), Some(10));
+            assert_eq!(locate_break(target, "<br><svg><html>"), None);
+            assert_eq!(
+                locate_break(target, "<br><textarea><html></textarea>"),
+                None
+            );
+            // Never in an AMP document.
+            assert_eq!(locate_break(target, "<html amp><img>"), None);
+            assert_eq!(locate_break(target, "<html \u{26a1}4email><img>"), None);
+            assert_eq!(locate_break(target, "<html ampx><img>"), Some(11));
+        }
+        // A `</head>` tag closes the head the `before head` mode opens.
+        assert_eq!(
+            locate_break(Strategy::HeadOpenTag, "<html></head><head>"),
+            Some(6)
+        );
+        assert_eq!(locate_break(Strategy::HeadCloseTag, "<html></head>"), None);
+    }
+
+    #[test]
+    fn foreign_content_within_a_template() {
+        for target in [Strategy::HeadOpenTag, Strategy::HeadCloseTag] {
+            // Where it ends the template takes namespaces: the search gives up, rather than inject
+            // within the template.
+            for content in [
+                "<svg><template></template></svg><div>x</div>",
+                "<svg><foreignObject><style>/* </template> */</style></foreignObject></svg>",
+                "<svg><![CDATA[</template>]]></svg>",
+                "<math><mi>",
+            ] {
+                assert_eq!(
+                    locate_break(
+                        target,
+                        &format!("<html><template>{content}</template><img>")
+                    ),
+                    None
+                );
+            }
+            // Not on an element that holds nothing.
+            assert_eq!(
+                locate_break(target, "<html><template><svg/></template><img>"),
+                Some(33)
+            );
+        }
     }
 }

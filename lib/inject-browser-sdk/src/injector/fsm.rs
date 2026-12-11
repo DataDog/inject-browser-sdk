@@ -7,10 +7,12 @@
 //! Pure, zero-dependency scalar state machines and injection safety gates for the unified HTML
 //! head parser.
 //!
-//! Every injection decision made by the streaming parser passes through the gates defined here,
-//! ensuring the parser never injects inside comments, attribute values, raw text, templates,
-//! plaintext, foreign content, framesets, AMP documents, without HTML evidence, more than once, or
-//! before an unguarded character encoding declaration in the prescan window.
+//! This module is both compiled directly into `inject-browser-sdk` and formally verified in Lean 4
+//! via Google Anneal (`lib/inject-browser-sdk/proof/`). Every injection decision made by the
+//! streaming parser passes through the gates defined here, ensuring the parser never injects inside
+//! comments, attribute values, raw text, templates, plaintext, foreign content, framesets, AMP
+//! documents, without HTML evidence, more than once, or before an unguarded character encoding
+//! declaration in the prescan window.
 
 /// Injection strategy selector.
 #[repr(u8)]

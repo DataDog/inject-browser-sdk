@@ -8,6 +8,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::mem;
 
+mod byte_search;
 mod encoding;
 mod fsm;
 mod parser;

@@ -10,12 +10,12 @@
 //! A single `memchr`-accelerated streaming [`Tokenizer`] drives both:
 //! - [`HeadScanner`]: streams across arbitrary chunks with O(1) state to locate `<head>`,
 //!   `</head>`, or where the browser closes the head implicitly, delegating every injection
-//!   decision to the pure FSM gates in [`super::fsm`].
+//!   decision to the Anneal-verified gates in [`super::fsm`].
 //! - [`find_injection_point`]: drives the exact same [`Tokenizer`] over the buffered head window
 //!   to place the snippet after protected `<meta>` tags (`charset`, `X-UA-Compatible`,
 //!   `Content-Security-Policy`) without duplicating HTML tokenization logic.
 
-use memchr::{memchr, memchr2, memchr3};
+use super::byte_search::{skip_to, skip_to2, skip_to3};
 
 use super::encoding::{contains_encoding_declaration, meta_kind, MetaKind};
 use super::fsm::{
@@ -252,7 +252,8 @@ impl Tokenizer {
         };
     }
 
-    /// Maps the current tokenizer state to [`Context`] for the FSM gates in [`super::fsm`].
+    /// Maps the current tokenizer state to [`Context`] for the Anneal-verified gates in
+    /// [`super::fsm`].
     fn context(&self) -> Context {
         return match self.state {
             TokenizerState::Data
@@ -372,15 +373,16 @@ impl Tokenizer {
         return None;
     }
 
-    /// Skips runs of bytes that leave the tokenizer state unchanged using `memchr`.
+    /// Skips runs of bytes that leave the tokenizer state unchanged using `memchr` (or its
+    /// formally verified scalar equivalent under `#[cfg(anneal)]`).
     fn skip(&mut self, rest: &[u8], position: usize) -> SkipOutcome {
         return match self.state {
             TokenizerState::Plaintext => SkipOutcome::Advanced(rest.len()),
             TokenizerState::Data if self.template_depth > 0 || self.ignore_text => {
-                SkipOutcome::Advanced(memchr(b'<', rest).unwrap_or(rest.len()))
+                SkipOutcome::Advanced(skip_to(b'<', rest))
             }
             TokenizerState::Data => {
-                let skipped = memchr2(b'<', b'&', rest).unwrap_or(rest.len());
+                let skipped = skip_to2(b'<', b'&', rest);
                 let markup_follows = skipped < rest.len();
                 if let Some(text) = self.text_start(&rest[..skipped], position, markup_follows) {
                     return SkipOutcome::TextAt {
@@ -392,20 +394,20 @@ impl Tokenizer {
                 SkipOutcome::Advanced(skipped)
             }
             TokenizerState::BogusComment if !self.stop_on_cdata || self.cdata_matched >= 7 => {
-                let skipped = memchr(b'>', rest).unwrap_or(rest.len());
+                let skipped = skip_to(b'>', rest);
                 self.push_declaration(&rest[..skipped]);
                 SkipOutcome::Advanced(skipped)
             }
             TokenizerState::Tag {
                 position: TagPosition::QuotedDouble,
                 ..
-            } => SkipOutcome::Advanced(memchr(b'"', rest).unwrap_or(rest.len())),
+            } => SkipOutcome::Advanced(skip_to(b'"', rest)),
             TokenizerState::Tag {
                 position: TagPosition::QuotedSingle,
                 ..
-            } => SkipOutcome::Advanced(memchr(b'\'', rest).unwrap_or(rest.len())),
+            } => SkipOutcome::Advanced(skip_to(b'\'', rest)),
             TokenizerState::Comment(_) => {
-                let skipped = memchr3(b'-', b'!', b'>', rest).unwrap_or(rest.len());
+                let skipped = skip_to3(b'-', b'!', b'>', rest);
                 if skipped != 0 {
                     self.state = TokenizerState::Comment(CommentState::Text);
                 }
@@ -413,8 +415,8 @@ impl Tokenizer {
             }
             TokenizerState::RawText { .. } if !self.recent_holds_sequence_start() => {
                 let skipped = match self.name_is(b"script") {
-                    true => memchr2(b'<', b'-', rest).unwrap_or(rest.len()),
-                    false => memchr(b'<', rest).unwrap_or(rest.len()),
+                    true => skip_to2(b'<', b'-', rest),
+                    false => skip_to(b'<', rest),
                 };
                 if skipped != 0 {
                     self.recent_length = 0;
@@ -943,7 +945,7 @@ enum SkipOutcome {
     TextAt { at: usize, advance: usize },
 }
 
-/// Streaming head scanner built on [`Tokenizer`] and the FSM gates in [`super::fsm`].
+/// Streaming head scanner built on [`Tokenizer`] and the Anneal-verified gates in [`super::fsm`].
 ///
 /// Used by both [`super::InjectionStrategy::HeadCloseTag`] and
 /// [`super::InjectionStrategy::HeadOpenTag`].

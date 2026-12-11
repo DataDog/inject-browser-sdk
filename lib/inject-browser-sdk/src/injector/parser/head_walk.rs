@@ -27,13 +27,202 @@ pub(in super::super) enum Placement {
     Decline,
 }
 
+struct HeadWalk<'a> {
+    window: &'a [u8],
+    charset_window: &'a [u8],
+    point: usize,
+    declared: bool,
+    leading: bool,
+    /// When skipping a raw-text element or `<template>` directly inside `<head>`:
+    /// `(tag_start, content_start)`.
+    open_element: Option<(usize, usize)>,
+    stop: Option<usize>,
+}
+
+impl<'a> HeadWalk<'a> {
+    fn new(window: &'a [u8], head_end: usize) -> Self {
+        let charset_window = &window[..window.len().min(DOCUMENT_CHARSET_SCAN_LIMIT)];
+        return Self {
+            window,
+            charset_window,
+            point: head_end,
+            declared: contains_encoding_declaration(&window[..head_end]),
+            leading: true,
+            open_element: None,
+            stop: None,
+        };
+    }
+
+    #[inline]
+    fn declares_within(&self, start: usize, end: usize) -> bool {
+        let end = end.min(self.charset_window.len());
+        return contains_encoding_declaration(&self.charset_window[start.min(end)..end]);
+    }
+
+    #[inline]
+    fn handle_event(&mut self, tok: &Tokenizer, event: TokenEvent) -> ScanControl {
+        if let Some(elem) = self.open_element {
+            return self.handle_open_element(tok, event, elem);
+        }
+        return match event {
+            TokenEvent::Text { at } | TokenEvent::Cdata { start: at } => {
+                self.stop = Some(at);
+                ScanControl::Break
+            }
+            TokenEvent::EndTag { start, tag, .. } => {
+                if decide_head_walk_end_tag(
+                    tag,
+                    start as u64,
+                    DOCUMENT_CHARSET_SCAN_LIMIT as u64,
+                    self.leading,
+                ) {
+                    self.stop = Some(start);
+                    return ScanControl::Break;
+                }
+                ScanControl::Continue
+            }
+            TokenEvent::StartTagEnd {
+                start,
+                end,
+                tag,
+                is_title,
+                is_raw_text,
+                ..
+            } => self.handle_start_tag_end(start, end, tag, is_title, is_raw_text),
+            TokenEvent::FreeMarkupEnd { .. }
+            | TokenEvent::StartTagName { .. }
+            | TokenEvent::RawTextEnd { .. } => ScanControl::Continue,
+        };
+    }
+
+    #[inline]
+    fn handle_open_element(
+        &mut self,
+        tok: &Tokenizer,
+        event: TokenEvent,
+        (elem_tag_start, elem_content_start): (usize, usize),
+    ) -> ScanControl {
+        match event {
+            TokenEvent::RawTextEnd { end }
+            | TokenEvent::EndTag {
+                end,
+                tag: TagClass::Template,
+                ..
+            } if tok.template_depth == 0 => {
+                if self.declares_within(elem_content_start, end) {
+                    self.declared = true;
+                    self.point = end;
+                }
+                self.open_element = None;
+            }
+            TokenEvent::Cdata { .. }
+            | TokenEvent::StartTagEnd {
+                tag: TagClass::Plaintext,
+                ..
+            }
+            | TokenEvent::StartTagEnd {
+                tag: TagClass::Foreign,
+                self_closing: false,
+                ..
+            } => {
+                self.stop = Some(elem_tag_start);
+                return ScanControl::Break;
+            }
+            _ => {}
+        }
+        return ScanControl::Continue;
+    }
+
+    #[inline]
+    fn handle_start_tag_end(
+        &mut self,
+        start: usize,
+        end: usize,
+        tag: TagClass,
+        is_title: bool,
+        is_raw_text: bool,
+    ) -> ScanControl {
+        match decide_head_walk_start_tag(
+            tag,
+            is_title,
+            is_raw_text,
+            start as u64,
+            DOCUMENT_CHARSET_SCAN_LIMIT as u64,
+            self.leading,
+        ) {
+            HeadWalkAction::Ignore => {}
+            HeadWalkAction::CheckMeta => {
+                let kind = meta_kind(&self.window[start..end]);
+                self.declared |= kind == MetaKind::Encoding;
+                if kind != MetaKind::Other {
+                    self.point = end;
+                }
+            }
+            HeadWalkAction::EnterOpenElement => {
+                if !is_title {
+                    self.leading = false;
+                }
+                self.open_element = Some((start, end));
+            }
+            HeadWalkAction::ContinueNonLeading => {
+                self.leading = false;
+            }
+            HeadWalkAction::Stop => {
+                self.stop = Some(start);
+                return ScanControl::Break;
+            }
+        }
+        return ScanControl::Continue;
+    }
+
+    /// Resolves the stop offset at the end of `window`, returning `None` when more bytes are needed.
+    fn resolve_stop(&self, tok: &Tokenizer, more: bool) -> Option<usize> {
+        if let Some(stop) = self.stop {
+            return Some(stop);
+        }
+        if let Some((elem_tag_start, elem_content_start)) = self.open_element {
+            if more && (self.leading || self.declares_within(elem_content_start, self.window.len()))
+            {
+                return None;
+            }
+            return Some(elem_tag_start);
+        }
+        return match tok.state {
+            TokenizerState::Data => (!(more && self.leading)).then_some(self.window.len()),
+            TokenizerState::CharacterReference { .. } if more => {
+                (!self.leading).then_some(self.window.len())
+            }
+            TokenizerState::CharacterReference { name, length } => {
+                Some(match is_whitespace_reference(&name[..length], false) {
+                    true => self.window.len(),
+                    false => tok.markup_start,
+                })
+            }
+            TokenizerState::RawText { .. } | TokenizerState::Plaintext => Some(self.window.len()),
+            TokenizerState::TagOpen
+            | TokenizerState::EndTagOpen
+            | TokenizerState::Tag { .. }
+            | TokenizerState::MarkupDeclarationOpen { .. }
+            | TokenizerState::Comment(_)
+            | TokenizerState::BogusComment => {
+                let start = tok.markup_start;
+                let walked = self.leading || start < DOCUMENT_CHARSET_SCAN_LIMIT;
+                if more && walked && (self.leading || tok.could_be_meta_start_tag()) {
+                    return None;
+                }
+                Some(start)
+            }
+        };
+    }
+}
+
 /// Returns where to inject the snippet within `window`, the first bytes of the document, given
 /// `head_end`, the index just past the `<head>` start tag (or the implied head start). `complete`
 /// tells whether `window` is the whole document; when it is not, it must hold at least
 /// [`DOCUMENT_CHARSET_SCAN_LIMIT`] bytes.
 ///
-/// Drives the exact same unified [`Tokenizer`] as [`HeadScanner`], placing the snippet after the
-/// last `<meta>` declaring character encoding, `X-UA-Compatible`, or `Content-Security-Policy`
+/// Drives the exact same unified [`Tokenizer`] as [`super::HeadScanner`], placing the snippet after
+/// the last `<meta>` declaring character encoding, `X-UA-Compatible`, or `Content-Security-Policy`
 /// within the head walk, while never pushing an encoding declaration out of the prescan window.
 pub(in super::super) fn find_injection_point(
     window: &[u8],
@@ -43,180 +232,18 @@ pub(in super::super) fn find_injection_point(
     let window = &window[..window.len().min(WALK_LIMIT)];
     let more = !complete && window.len() < WALK_LIMIT;
     debug_assert!(complete || window.len() >= DOCUMENT_CHARSET_SCAN_LIMIT);
-    let charset_window = &window[..window.len().min(DOCUMENT_CHARSET_SCAN_LIMIT)];
-    let declares_within = |start: usize, end: usize| {
-        let end = end.min(charset_window.len());
-        return contains_encoding_declaration(&charset_window[start.min(end)..end]);
-    };
 
-    let mut point = head_end;
-    let mut declared = contains_encoding_declaration(&window[..head_end]);
-    let mut leading = true;
-    // When skipping a raw-text element (`<script>`, `<title>`, `<style>`, `<noframes>`,
-    // `<noscript>`) or `<template>` directly inside `<head>`: `(tag_start, content_start)`.
-    let mut open_element: Option<(usize, usize)> = None;
-    let mut stop: Option<usize> = None;
-
+    let mut walk = HeadWalk::new(window, head_end);
     let mut tokenizer = Tokenizer::new(head_end, false, true);
     tokenizer.feed(&window[head_end..], |tok, event| {
-        // While inside a top-level raw-text or template element, wait for it to close.
-        if let Some((elem_tag_start, elem_content_start)) = open_element {
-            match event {
-                TokenEvent::RawTextEnd { end } if tok.template_depth == 0 => {
-                    if declares_within(elem_content_start, end) {
-                        declared = true;
-                        point = end;
-                    }
-                    open_element = None;
-                }
-                TokenEvent::EndTag {
-                    end,
-                    tag: TagClass::Template,
-                    ..
-                } if tok.template_depth == 0 => {
-                    if declares_within(elem_content_start, end) {
-                        declared = true;
-                        point = end;
-                    }
-                    open_element = None;
-                }
-                TokenEvent::Cdata { .. } => {
-                    stop = Some(elem_tag_start);
-                    return ScanControl::Break;
-                }
-                TokenEvent::StartTagEnd {
-                    tag: TagClass::Plaintext,
-                    ..
-                } => {
-                    stop = Some(elem_tag_start);
-                    return ScanControl::Break;
-                }
-                TokenEvent::StartTagEnd {
-                    tag: TagClass::Foreign,
-                    self_closing: false,
-                    ..
-                } => {
-                    stop = Some(elem_tag_start);
-                    return ScanControl::Break;
-                }
-                _ => {}
-            }
-            return ScanControl::Continue;
-        }
-
-        match event {
-            TokenEvent::Text { at } => {
-                stop = Some(at);
-                return ScanControl::Break;
-            }
-            TokenEvent::Cdata { start } => {
-                stop = Some(start);
-                return ScanControl::Break;
-            }
-            TokenEvent::EndTag { start, tag, .. } => {
-                if decide_head_walk_end_tag(
-                    tag,
-                    start as u64,
-                    DOCUMENT_CHARSET_SCAN_LIMIT as u64,
-                    leading,
-                ) {
-                    stop = Some(start);
-                    return ScanControl::Break;
-                }
-            }
-            TokenEvent::StartTagEnd {
-                start,
-                end,
-                tag,
-                is_title,
-                is_raw_text,
-                ..
-            } => match decide_head_walk_start_tag(
-                tag,
-                is_title,
-                is_raw_text,
-                start as u64,
-                DOCUMENT_CHARSET_SCAN_LIMIT as u64,
-                leading,
-            ) {
-                HeadWalkAction::Ignore => return ScanControl::Continue,
-                HeadWalkAction::CheckMeta => {
-                    let kind = meta_kind(&window[start..end]);
-                    declared |= kind == MetaKind::Encoding;
-                    if kind != MetaKind::Other {
-                        point = end;
-                    }
-                }
-                HeadWalkAction::EnterOpenElement => {
-                    if !is_title {
-                        leading = false;
-                    }
-                    open_element = Some((start, end));
-                }
-                HeadWalkAction::ContinueNonLeading => {
-                    leading = false;
-                }
-                HeadWalkAction::Stop => {
-                    stop = Some(start);
-                    return ScanControl::Break;
-                }
-            },
-            TokenEvent::FreeMarkupEnd { .. }
-            | TokenEvent::StartTagName { .. }
-            | TokenEvent::RawTextEnd { .. } => {}
-        }
-        return ScanControl::Continue;
+        return walk.handle_event(tok, event);
     });
 
-    let stop = match stop {
-        Some(stop) => stop,
-        None => {
-            if let Some((elem_tag_start, elem_content_start)) = open_element {
-                if more && (leading || declares_within(elem_content_start, window.len())) {
-                    return Placement::NeedMore;
-                }
-                elem_tag_start
-            } else {
-                match tokenizer.state {
-                    TokenizerState::Data => {
-                        if more && leading {
-                            return Placement::NeedMore;
-                        }
-                        window.len()
-                    }
-                    TokenizerState::CharacterReference { name, length } => {
-                        if more {
-                            if leading {
-                                return Placement::NeedMore;
-                            }
-                            window.len()
-                        } else if !is_whitespace_reference(&name[..length], false) {
-                            tokenizer.markup_start
-                        } else {
-                            window.len()
-                        }
-                    }
-                    TokenizerState::TagOpen
-                    | TokenizerState::EndTagOpen
-                    | TokenizerState::Tag { .. }
-                    | TokenizerState::MarkupDeclarationOpen { .. }
-                    | TokenizerState::Comment(_)
-                    | TokenizerState::BogusComment => {
-                        let start = tokenizer.markup_start;
-                        let walked = leading || start < DOCUMENT_CHARSET_SCAN_LIMIT;
-                        if more && walked && (leading || tokenizer.could_be_meta_start_tag()) {
-                            return Placement::NeedMore;
-                        }
-                        start
-                    }
-                    TokenizerState::RawText { .. } | TokenizerState::Plaintext => window.len(),
-                }
-            }
-        }
+    let Some(stop) = walk.resolve_stop(&tokenizer, more) else {
+        return Placement::NeedMore;
     };
-
-    if !declared && declares_within(stop, charset_window.len()) {
+    if !walk.declared && walk.declares_within(stop, walk.charset_window.len()) {
         return Placement::Decline;
     }
-    return Placement::At(point);
+    return Placement::At(walk.point);
 }

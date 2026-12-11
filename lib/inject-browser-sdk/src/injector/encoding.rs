@@ -488,20 +488,15 @@ pub(super) fn contains_encoding_declaration(content: &[u8]) -> bool {
     }
     let mut i = 0;
 
-    while i < content.len() {
-        let Some(lt) = memchr(b'<', &content[i..]) else {
-            return false;
-        };
+    while let Some(lt) = memchr(b'<', &content[i..]) {
         i += lt;
-
         if content[i..].starts_with(b"<!--") {
-            match skip_prescan_comment(content, i) {
-                Some(end) => i = end,
-                None => return false,
-            }
+            let Some(end) = skip_prescan_comment(content, i) else {
+                return false;
+            };
+            i = end;
             continue;
         }
-
         // The prescan knows no CDATA section and reads what it holds as markup.
         if content[i..].starts_with(b"<![CDATA[") {
             i += b"<![CDATA[".len();
@@ -516,13 +511,13 @@ pub(super) fn contains_encoding_declaration(content: &[u8]) -> bool {
 
         // Doctype or bogus comment (`<!...>`, `<?...>`, `</` not followed by ASCII alpha):
         // ends at the very next `>`.
-        let is_bogus = matches!(first, b'!' | b'?')
-            || (first == b'/' && !rest.get(1).is_some_and(u8::is_ascii_alphabetic));
-        if is_bogus {
-            match memchr(b'>', rest) {
-                Some(close) => i = tag_start + 1 + close + 1,
-                None => return false,
-            }
+        if matches!(first, b'!' | b'?')
+            || (first == b'/' && !rest.get(1).is_some_and(u8::is_ascii_alphabetic))
+        {
+            let Some(close) = memchr(b'>', rest) else {
+                return false;
+            };
+            i = tag_start + close + 2;
             continue;
         }
 
@@ -533,12 +528,9 @@ pub(super) fn contains_encoding_declaration(content: &[u8]) -> bool {
             continue;
         }
 
-        let Some(tag_close) = find_prescan_tag_close(rest) else {
-            return !closing
-                && is_meta_tag_name(rest)
-                && has_encoding_attributes(&content[tag_start..]);
-        };
-        let tag_end = tag_start + 1 + tag_close + 1;
+        let tag_end = find_prescan_tag_close(rest)
+            .map(|close| return tag_start + close + 2)
+            .unwrap_or(content.len());
         if !closing
             && is_meta_tag_name(rest)
             && has_encoding_attributes(&content[tag_start..tag_end])
@@ -566,14 +558,10 @@ fn is_meta_tag_name(rest: &[u8]) -> bool {
 fn skip_prescan_comment(input: &[u8], start: usize) -> Option<usize> {
     let mut state = CommentState::OpenDash2;
     let mut i = start + b"<!--".len();
-    while i < input.len() {
-        let skipped = memchr3(b'-', b'!', b'>', &input[i..]).unwrap_or(input.len() - i);
-        if skipped != 0 {
+    while let Some(rel) = memchr3(b'-', b'!', b'>', &input[i..]) {
+        if rel != 0 {
             state = CommentState::Text;
-            i += skipped;
-            if i >= input.len() {
-                return None;
-            }
+            i += rel;
         }
         let byte = input[i];
         if comment_closes_on(state, byte) {
@@ -587,7 +575,7 @@ fn skip_prescan_comment(input: &[u8], start: usize) -> Option<usize> {
 
 /// Bytes that may change [`TagPosition`] inside a tag name, attribute name, or unquoted attribute
 /// value: whitespace, `/`, `=`, quotes, and `>`.
-pub(super) const TAG_DELIMITERS: [bool; 256] = {
+const TAG_DELIMITERS: [bool; 256] = {
     let mut table = [false; 256];
     let delimiters = *b"\t\n\x0C\r /='\">";
     let mut i = 0;
@@ -598,45 +586,58 @@ pub(super) const TAG_DELIMITERS: [bool; 256] = {
     table
 };
 
-/// Finds the `>` closing the tag whose bytes after `<` are `rest`, using [`tag_closes_on`] and
-/// [`step_tag_position`].
-fn find_prescan_tag_close(rest: &[u8]) -> Option<usize> {
-    let mut position = TagPosition::TagName;
-    let mut index = usize::from(rest.first() == Some(&b'/'));
-    while index < rest.len() {
-        match position {
+/// Advances through tag bytes in `rest`, updating `position` until either a closing `>` is
+/// reached (returning its index) or `rest` ends (returning `rest.len()`).
+#[inline]
+pub(super) fn scan_tag_to_close(rest: &[u8], position: &mut TagPosition) -> usize {
+    let mut i = 0;
+    while i < rest.len() {
+        match *position {
             TagPosition::QuotedDouble => {
-                index += memchr(b'"', &rest[index..])?;
-                position = TagPosition::BeforeAttributeName;
-                index += 1;
+                let Some(rel) = memchr(b'"', &rest[i..]) else {
+                    return rest.len();
+                };
+                *position = TagPosition::BeforeAttributeName;
+                i += rel + 1;
                 continue;
             }
             TagPosition::QuotedSingle => {
-                index += memchr(b'\'', &rest[index..])?;
-                position = TagPosition::BeforeAttributeName;
-                index += 1;
+                let Some(rel) = memchr(b'\'', &rest[i..]) else {
+                    return rest.len();
+                };
+                *position = TagPosition::BeforeAttributeName;
+                i += rel + 1;
                 continue;
             }
             TagPosition::TagName
             | TagPosition::AttributeName
             | TagPosition::UnquotedAttributeValue => {
-                while index < rest.len() && !TAG_DELIMITERS[usize::from(rest[index])] {
-                    index += 1;
+                while i < rest.len() && !TAG_DELIMITERS[usize::from(rest[i])] {
+                    i += 1;
                 }
-                if index >= rest.len() {
-                    return None;
+                if i >= rest.len() {
+                    return rest.len();
                 }
             }
             _ => {}
         }
-        let byte = rest[index];
-        if tag_closes_on(position, byte) {
-            return Some(index);
+        let byte = rest[i];
+        if tag_closes_on(*position, byte) {
+            return i;
         }
-        position = step_tag_position(position, byte);
-        index += 1;
+        *position = step_tag_position(*position, byte);
+        i += 1;
     }
-    return None;
+    return rest.len();
+}
+
+/// Finds the `>` closing the tag whose bytes after `<` are `rest`, using [`scan_tag_to_close`].
+#[inline]
+fn find_prescan_tag_close(rest: &[u8]) -> Option<usize> {
+    let mut position = TagPosition::TagName;
+    let start = usize::from(rest.first() == Some(&b'/'));
+    let index = start + scan_tag_to_close(&rest[start..], &mut position);
+    return (index < rest.len()).then_some(index);
 }
 
 /// Whether `content` holds `<meta`, in any case, anywhere: cheap branchless necessary condition for

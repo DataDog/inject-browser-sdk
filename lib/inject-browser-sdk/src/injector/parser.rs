@@ -20,7 +20,9 @@ mod head_walk;
 mod tokenizer;
 
 #[cfg(test)]
-mod tests;
+mod head_scanner_tests;
+#[cfg(test)]
+mod head_walk_tests;
 
 pub(super) use head_scanner::{HeadPoint, HeadScanner};
 pub(super) use head_walk::{find_injection_point, Placement};

@@ -365,6 +365,8 @@ void update_module_context(ModuleContext& ctx, const IHttpServer& server, PCWSTR
       clear_module_context(ctx);
       return;
     }
+    // Retry with web.config alone. Reading the same invalid defaults again would fail.
+    snippet_config_set_auto_stable_config(config.settings.get(), false);
     auto* web_config_snippet = snippet_config_build(config.settings.get(), nullptr);
     if (web_config_snippet != nullptr && web_config_snippet->error_code == 0) {
       drop_stable_config_snippet();

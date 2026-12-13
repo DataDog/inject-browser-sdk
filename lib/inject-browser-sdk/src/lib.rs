@@ -22,7 +22,10 @@ mod snippet;
 // target used when embedding this crate in a Wasm guest such as a Cocoon
 // shim) has no file system, so hosts read stable configuration themselves and
 // pass resolved values through the ordinary configuration API instead.
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(
+    feature = "stable_config",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 pub mod platform;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod stable_config;

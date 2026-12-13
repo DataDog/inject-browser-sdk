@@ -199,8 +199,8 @@ impl StableConfigInternal {
 
 /// Read stable configuration once for reuse across several snippets.
 ///
-/// An absent `application_monitoring.yaml` is not an error: the returned handle
-/// has `is_empty == true`. Read and parse failures set `error_code`.
+/// Missing files and builds without the `stable_config` feature return an
+/// empty handle. Read and parse failures set `error_code`.
 ///
 /// # Memory ownership
 ///
@@ -222,6 +222,7 @@ pub unsafe extern "C" fn stable_config_read(
 /// Read stable configuration with optional explicit source paths. A NULL path
 /// uses the platform default for that source. Paths must be UTF-8. The same
 /// precedence and ownership rules apply as for [`stable_config_read`].
+/// Without the `stable_config` feature no files are read.
 ///
 /// # Safety
 ///

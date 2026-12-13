@@ -8,8 +8,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::CStr;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "stable_config"))]
 use libdd_library_config::ConfigRead;
+#[cfg(feature = "stable_config")]
 use libdd_library_config::LibraryConfig;
 
 use crate::configuration::{parse_bool, Configuration, ConfigurationOverlay};
@@ -38,6 +39,7 @@ struct Entry {
 }
 
 impl Entry {
+    #[cfg(feature = "stable_config")]
     fn new(config: LibraryConfig) -> Self {
         let mut value = config.value;
         value.reserve_exact(1);
@@ -181,6 +183,7 @@ fn empty_config_message(logs: &[String]) -> String {
     return alloc::format!("{base}\n{}", logs.join("\n"));
 }
 
+#[cfg(feature = "stable_config")]
 fn stable_config_from_read(read: crate::platform::StableConfigRead) -> Result<StableConfig, Error> {
     // The configurator can turn a source failure such as TooLarge into Ok, keeping
     // the entries of a lower-priority source. Reject that partial result: the source
@@ -196,15 +199,16 @@ fn stable_config_from_read(read: crate::platform::StableConfigRead) -> Result<St
 }
 
 /// Read and parse the local and fleet-managed stable configuration once.
-/// Missing files return an empty [`StableConfig`].
+/// Missing files or a build without the `stable_config` feature return an
+/// empty [`StableConfig`].
 pub fn read_stable_config(language: &str, debug_logs: bool) -> Result<StableConfig, Error> {
-    let read =
-        crate::platform::read_stable_configs(language, debug_logs).map_err(Error::StableConfig)?;
-    return stable_config_from_read(read);
+    return read_stable_config_with_paths(language, debug_logs, None, None);
 }
 
 /// The standard reader with optional explicit local and fleet paths. `None`
 /// retains libdd-library-config's platform path for that source.
+/// Without the `stable_config` feature all paths are ignored and no I/O occurs.
+#[cfg(feature = "stable_config")]
 pub fn read_stable_config_with_paths(
     language: &str,
     debug_logs: bool,
@@ -220,6 +224,18 @@ pub fn read_stable_config_with_paths(
     )
     .map_err(Error::StableConfig)?;
     return stable_config_from_read(read);
+}
+
+/// Return empty defaults without accessing either file when the
+/// `stable_config` feature is disabled.
+#[cfg(not(feature = "stable_config"))]
+pub fn read_stable_config_with_paths(
+    _language: &str,
+    _debug_logs: bool,
+    _local_path: Option<&str>,
+    _fleet_path: Option<&str>,
+) -> Result<StableConfig, Error> {
+    return Ok(StableConfig::empty());
 }
 
 /// Build a snippet from Datadog stable configuration files, with an optional overlay.
@@ -238,7 +254,7 @@ pub fn snippet_from_stable_config(
 /// Variant of [`snippet_from_stable_config`] that accepts a caller-supplied
 /// reader. Intended for tests that need to exercise populated YAML input
 /// without touching the real filesystem.
-#[cfg(test)]
+#[cfg(all(test, feature = "stable_config"))]
 pub(crate) fn snippet_from_stable_config_with_reader<R: ConfigRead>(
     reader: &R,
     language: &str,
@@ -250,7 +266,7 @@ pub(crate) fn snippet_from_stable_config_with_reader<R: ConfigRead>(
     return stable_config_from_read(read)?.build_snippet(overlay);
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "stable_config"))]
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;

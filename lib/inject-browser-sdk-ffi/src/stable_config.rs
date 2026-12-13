@@ -7,7 +7,6 @@
 use alloc::boxed::Box;
 use alloc::ffi::CString;
 use alloc::string::{String, ToString};
-use alloc::vec::Vec;
 use core::ffi::{c_char, CStr};
 use core::ptr::null;
 
@@ -137,7 +136,7 @@ pub struct StableConfig {
     pub error_code: u8,
     /// The error message. `NULL` when the read succeeded.
     pub error_message: *const c_char,
-    /// Whether no configuration entry matched this process.
+    /// Whether no supported RUM option matched. Host keys may still be available.
     pub is_empty: bool,
 }
 
@@ -151,29 +150,18 @@ struct StableConfigInternal {
     inner: Result<CoreStableConfig, Error>,
     // Owns the allocation referenced by `error_message` on the error path.
     _error_message_storage: Option<CString>,
-    // NUL-terminated copies of the matched entries, for `stable_config_get`.
-    values: Vec<(String, CString)>,
 }
 
 impl StableConfigInternal {
     fn new(result: Result<CoreStableConfig, Error>) -> Self {
         match result {
             Ok(config) => {
-                // A value holding a NUL byte cannot cross the C boundary; treat it as unset.
-                let values = config
-                    .entries()
-                    .filter_map(|(name, value)| {
-                        let value = CString::new(value).ok();
-                        return value.map(|value| return (String::from(name), value));
-                    })
-                    .collect();
                 return Self {
                     error_code: 0,
                     error_message: null(),
                     is_empty: config.is_empty(),
                     inner: Ok(config),
                     _error_message_storage: None,
-                    values,
                 };
             }
             Err(error) => {
@@ -191,7 +179,6 @@ impl StableConfigInternal {
                     is_empty: true,
                     inner: Err(error),
                     _error_message_storage: Some(error_message),
-                    values: Vec::new(),
                 };
             }
         }
@@ -233,8 +220,8 @@ pub unsafe extern "C" fn stable_config_read(
 }
 
 /// Read stable configuration with optional explicit source paths. A NULL path
-/// uses the normal platform path. IIS uses explicit paths only for isolated
-/// worker-process tests; parsing and priority remain in libdd-library-config.
+/// uses the platform default for that source. Paths must be UTF-8. The same
+/// precedence and ownership rules apply as for [`stable_config_read`].
 ///
 /// # Safety
 ///
@@ -247,41 +234,23 @@ pub unsafe extern "C" fn stable_config_read_with_paths(
     local_path: *const c_char,
     fleet_path: *const c_char,
 ) -> *mut StableConfig {
-    if language.is_null() {
-        return StableConfigInternal::new(Err(Error::FfiNullPointer(String::from("language"))))
-            .into_public_ptr();
-    }
-
-    let language_cstr = CStr::from_ptr(language);
-    let language_str = match cstr_to_str(language_cstr, "language") {
-        Ok(s) => s,
-        Err(e) => return StableConfigInternal::new(Err(e)).into_public_ptr(),
+    let read = || {
+        let optional_str = |ptr: *const c_char, field: &str| {
+            if ptr.is_null() {
+                return Ok(None);
+            }
+            return cstr_to_str(CStr::from_ptr(ptr), field).map(Some);
+        };
+        let language = optional_str(language, "language")?
+            .ok_or_else(|| return Error::FfiNullPointer(String::from("language")))?;
+        return read_stable_config_with_paths(
+            language,
+            debug_logs,
+            optional_str(local_path, "local_path")?,
+            optional_str(fleet_path, "fleet_path")?,
+        );
     };
-
-    let local_path = if local_path.is_null() {
-        None
-    } else {
-        match cstr_to_str(CStr::from_ptr(local_path), "local_path") {
-            Ok(path) => Some(path),
-            Err(e) => return StableConfigInternal::new(Err(e)).into_public_ptr(),
-        }
-    };
-    let fleet_path = if fleet_path.is_null() {
-        None
-    } else {
-        match cstr_to_str(CStr::from_ptr(fleet_path), "fleet_path") {
-            Ok(path) => Some(path),
-            Err(e) => return StableConfigInternal::new(Err(e)).into_public_ptr(),
-        }
-    };
-
-    return StableConfigInternal::new(read_stable_config_with_paths(
-        language_str,
-        debug_logs,
-        local_path,
-        fleet_path,
-    ))
-    .into_public_ptr();
+    return StableConfigInternal::new(read()).into_public_ptr();
 }
 
 /// Build a snippet from an already-read [`StableConfig`]. Does no file I/O.
@@ -293,8 +262,8 @@ pub unsafe extern "C" fn stable_config_read_with_paths(
 ///
 /// # Safety
 ///
-/// - `config` must be a non-NULL pointer returned by [`stable_config_read`] and
-///   not yet passed to [`stable_config_cleanup`].
+/// - `config` must be a live, non-NULL handle from [`stable_config_read`]
+///   or [`stable_config_read_with_paths`].
 /// - If `json_overlay` is non-null, it must point to a valid NUL-terminated C
 ///   string.
 #[no_mangle]
@@ -334,8 +303,9 @@ pub(crate) unsafe fn build_snippet(
 }
 
 /// The stable-configuration value of `key` matched for this process, or NULL
-/// when unset. For host settings outside the Browser SDK configuration, such
-/// as where the snippet is injected.
+/// when unset, the read failed, or the value contains a NUL byte. Host options
+/// are available even when `is_empty` is true. This reads the original value
+/// independently of any overlays used to build snippets.
 ///
 /// # Memory ownership
 ///
@@ -344,8 +314,9 @@ pub(crate) unsafe fn build_snippet(
 ///
 /// # Safety
 ///
-/// `config` must be NULL or a live handle from [`stable_config_read`]; `key`
-/// must be NULL or a NUL-terminated C string. Either NULL returns NULL.
+/// `config` must be NULL or a live handle from [`stable_config_read`] or
+/// [`stable_config_read_with_paths`]. `key` must be NULL or a NUL-terminated
+/// C string. Either NULL returns NULL.
 #[no_mangle]
 pub unsafe extern "C" fn stable_config_get(
     config: *const StableConfig,
@@ -358,19 +329,19 @@ pub unsafe extern "C" fn stable_config_get(
         return null();
     };
     return StableConfigInternal::borrow_public_ptr(config)
-        .values
-        .iter()
-        .find(|(name, _)| return name == key)
-        .map_or(null(), |(_, value)| return value.as_ptr());
+        .inner
+        .as_ref()
+        .ok()
+        .and_then(|stable| return stable.get_cstr(key))
+        .map_or(null(), CStr::as_ptr);
 }
 
-/// Free a [`StableConfig`] created by [`stable_config_read`]. Existing snippets
-/// remain valid.
+/// Free a [`StableConfig`]. Existing snippets remain valid.
 ///
 /// # Safety
 ///
-/// `config` must be a pointer returned by [`stable_config_read`] and not
-/// already freed. NULL is tolerated and does nothing.
+/// `config` must be a live handle from [`stable_config_read`] or
+/// [`stable_config_read_with_paths`]. NULL is tolerated and does nothing.
 #[no_mangle]
 pub unsafe extern "C" fn stable_config_cleanup(config: *mut StableConfig) {
     if config.is_null() {

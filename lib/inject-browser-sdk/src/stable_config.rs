@@ -6,6 +6,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::ffi::CStr;
 
 #[cfg(test)]
 use libdd_library_config::ConfigRead;
@@ -29,9 +30,32 @@ pub struct StableConfigSnippet {
     pub remote_configuration_id: Option<String>,
 }
 
+// Keep one UTF-8 buffer per value. Rust borrows the original text, and C
+// borrows the same storage including its terminator for the handle's lifetime.
+struct Entry {
+    name: String,
+    value_with_nul: String,
+}
+
+impl Entry {
+    fn new(config: LibraryConfig) -> Self {
+        let mut value = config.value;
+        value.reserve_exact(1);
+        value.push('\0');
+        return Self {
+            name: config.name,
+            value_with_nul: value,
+        };
+    }
+
+    fn value(&self) -> &str {
+        return &self.value_with_nul[..self.value_with_nul.len() - 1];
+    }
+}
+
 /// Entries read once from the `application_monitoring.yaml` files, reusable across overlays.
 pub struct StableConfig {
-    configs: Vec<LibraryConfig>,
+    configs: Vec<Entry>,
     logs: Vec<String>,
     empty_file_present: bool,
 }
@@ -46,26 +70,29 @@ impl StableConfig {
         };
     }
 
-    /// The value of a stable-configuration key matched for this process,
-    /// for host settings outside the Browser SDK configuration.
-    pub fn get(&self, key: &str) -> Option<&str> {
-        return self.lookup(key);
+    fn entry(&self, key: &str) -> Option<&Entry> {
+        return self.configs.iter().find(|entry| return entry.name == key);
     }
 
-    /// Every matched key and value, in priority order.
+    /// The effective value of a stable-configuration key for this process.
+    pub fn get(&self, key: &str) -> Option<&str> {
+        return self.entry(key).map(Entry::value);
+    }
+
+    /// Borrow the effective value as a C string. Values containing NUL bytes
+    /// remain available through [`Self::get`] but cannot be represented here.
+    pub fn get_cstr(&self, key: &str) -> Option<&CStr> {
+        let entry = self.entry(key)?;
+        return CStr::from_bytes_with_nul(entry.value_with_nul.as_bytes()).ok();
+    }
+
+    /// Resolved key-value pairs after applying source precedence. Iteration order
+    /// is unspecified.
     pub fn entries(&self) -> impl Iterator<Item = (&str, &str)> {
         return self
             .configs
             .iter()
-            .map(|config| return (config.name.as_str(), config.value.as_str()));
-    }
-
-    fn lookup(&self, key: &str) -> Option<&str> {
-        return self
-            .configs
-            .iter()
-            .find(|config| return config.name == key)
-            .map(|config| return config.value.as_str());
+            .map(|entry| return (entry.name.as_str(), entry.value()));
     }
 
     fn disabled_snippet(
@@ -76,14 +103,12 @@ impl StableConfig {
         let application_id = overlay
             .and_then(|value| return value.rum.application_id.clone())
             .or_else(|| {
-                return self.lookup("DD_RUM_APPLICATION_ID").map(String::from);
+                return self.get("DD_RUM_APPLICATION_ID").map(String::from);
             });
         let remote_configuration_id = overlay
             .and_then(|value| return value.rum.remote_configuration_id.clone())
             .or_else(|| {
-                return self
-                    .lookup("DD_RUM_REMOTE_CONFIGURATION_ID")
-                    .map(String::from);
+                return self.get("DD_RUM_REMOTE_CONFIGURATION_ID").map(String::from);
             });
         return StableConfigSnippet {
             bytes: Vec::new(),
@@ -102,7 +127,7 @@ impl StableConfig {
     }
 
     /// Build a snippet from this configuration, with an optional overlay merged
-    /// on top of it via [`Configuration::overlay`]. Does no I/O.
+    /// over the defaults before parsing them. Does no I/O.
     ///
     /// Returns [`Error::StableConfigAbsent`] when there is nothing to build
     /// from: no entries matched and no overlay was supplied.
@@ -124,7 +149,7 @@ impl StableConfig {
         let enabled = match overlay.as_ref().and_then(|value| return value.enabled) {
             Some(enabled) => Some(enabled),
             None => self
-                .lookup("DD_RUM_ENABLED")
+                .get("DD_RUM_ENABLED")
                 .map(|raw| return parse_bool(raw, "DD_RUM_ENABLED"))
                 .transpose()?,
         };
@@ -132,19 +157,10 @@ impl StableConfig {
             return Ok(self.disabled_snippet(overlay.as_ref(), enabled));
         }
 
-        let mut config = Configuration::from_lookup(|key| {
-            if overlay
-                .as_ref()
-                .is_some_and(|value| return value.overrides_stable_key(key))
-            {
-                return None;
-            }
-            return self.lookup(key);
-        })?;
-
-        if let Some(o) = overlay {
-            config.overlay(o);
-        }
+        let config = Configuration::from_lookup_with_overlay(
+            |key| return self.get(key),
+            overlay.unwrap_or_default(),
+        )?;
 
         return Ok(StableConfigSnippet {
             bytes: generate_snippet(&config)?,
@@ -173,7 +189,7 @@ fn stable_config_from_read(read: crate::platform::StableConfigRead) -> Result<St
         return Err(Error::StableConfig(empty_config_message(&read.logs)));
     }
     return Ok(StableConfig {
-        configs: read.configs,
+        configs: read.configs.into_iter().map(Entry::new).collect(),
         logs: read.logs,
         empty_file_present: read.empty_file_present,
     });
@@ -195,8 +211,12 @@ pub fn read_stable_config_with_paths(
     local_path: Option<&str>,
     fleet_path: Option<&str>,
 ) -> Result<StableConfig, Error> {
-    let read = crate::platform::read_stable_configs_with_paths(
-        language, debug_logs, local_path, fleet_path,
+    let read = crate::platform::read_stable_configs_with_reader_at_paths(
+        &crate::platform::PlatformConfigRead,
+        language,
+        debug_logs,
+        local_path,
+        fleet_path,
     )
     .map_err(Error::StableConfig)?;
     return stable_config_from_read(read);
@@ -306,6 +326,8 @@ mod tests {
   DD_RUM_APPLICATION_ID: stable-app
   DD_RUM_CLIENT_TOKEN: stable-token
   DD_RUM_SESSION_SAMPLE_RATE: invalid
+  DD_RUM_TRACK_USER_INTERACTION: invalid
+  DD_RUM_TRACK_USER_INTERACTIONS: invalid
 "#;
         let read = crate::platform::read_stable_configs_with_reader(
             &ContentReader(Some(STABLE)),
@@ -318,6 +340,7 @@ mod tests {
             major_version: Some(5),
             rum: RumConfiguration {
                 session_sample_rate: Some(10.0),
+                track_user_interactions: Some(false),
                 ..Default::default()
             },
             ..Default::default()
@@ -330,6 +353,12 @@ mod tests {
         assert!(text.contains("/v5/datadog-rum.js"));
         let init = extract_init_json(&snippet.bytes);
         assert_eq!(init["sessionSampleRate"], Value::from(10.0));
+        assert_eq!(init["trackUserInteractions"], false);
+        // The same handle still reports the invalid defaults without an override.
+        assert!(matches!(
+            config.build_snippet(None),
+            Err(Error::StableConfig(_))
+        ));
     }
 
     /// Reader whose files always exceed the configurator's size gate, which reclassifies
@@ -525,6 +554,30 @@ mod tests {
     }
 
     #[test]
+    fn rust_and_c_views_share_storage_without_truncating_values() {
+        let read = crate::platform::read_stable_configs_with_reader(
+            &ContentReader(Some(
+                br#"apm_configuration_default:
+  DD_RUM_SERVICE: "web"
+  DD_RUM_ENVIRONMENT: "test\0suffix"
+  DD_RUM_VERSION: ""
+"#,
+            )),
+            "browser-sdk",
+            false,
+        )
+        .unwrap();
+        let config = stable_config_from_read(read).unwrap();
+        let service = config.get("DD_RUM_SERVICE").unwrap();
+        let c_service = config.get_cstr("DD_RUM_SERVICE").unwrap();
+        assert_eq!(service, "web");
+        assert_eq!(service.as_ptr(), c_service.to_bytes().as_ptr());
+        assert_eq!(config.get("DD_RUM_ENVIRONMENT"), Some("test\0suffix"));
+        assert!(config.get_cstr("DD_RUM_ENVIRONMENT").is_none());
+        assert_eq!(config.get_cstr("DD_RUM_VERSION"), Some(c""));
+    }
+
+    #[test]
     fn one_read_serves_many_snippets() {
         let reader = CountingReader {
             reads: core::cell::Cell::new(0),
@@ -534,11 +587,7 @@ mod tests {
         let after_read = reader.reads.get();
         assert!(after_read > 0, "the files should have been read once");
 
-        let config = StableConfig {
-            configs: read.configs,
-            logs: read.logs,
-            empty_file_present: read.empty_file_present,
-        };
+        let config = stable_config_from_read(read).unwrap();
 
         for _ in 0..5 {
             config

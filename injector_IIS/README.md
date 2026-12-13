@@ -59,36 +59,90 @@ kernel-mode fast path:
 </system.webServer>
 ```
 
-## Stable configuration
+### Compressed responses are not injected
 
-Defaults can also come from the Datadog stable configuration files, read once per worker process:
+The module cannot read a compressed body. A response that already has a `Content-Encoding` header
+when the module sees it goes out untouched. IIS dynamic compression runs after the module, so it
+is fine: the page is injected, then compressed. IIS may still skip compression, depending on its
+settings and CPU load (for example `dynamicCompressionDisableCpuUsage`). Two other cases are not
+fine.
 
-* `C:\ProgramData\Datadog\application_monitoring.yaml`
-* `C:\ProgramData\Datadog\managed\datadog-agent\stable\application_monitoring.yaml` (fleet-managed,
-  takes precedence)
+IIS static compression serves a compressed copy of a static file to clients that accept gzip. These
+clients get the page without the snippet. Turn static compression off for the site and dynamic
+compression on (role service `Web-Dyn-Compression`). The page is then injected, then compressed by
+dynamic compression:
 
-Rules there can select workers by their process arguments and environment, so app pools can get
-different defaults. A value the `datadogRum` section sets explicitly overrides stable
-configuration; schema defaults do not. The Browser SDK options use the `DD_RUM_*` keys
-(`DD_RUM_ENABLED`, `DD_RUM_MAJOR_VERSION`, `DD_RUM_APPLICATION_ID`, `DD_RUM_CLIENT_TOKEN`,
-`DD_RUM_SITE`, ...), and the module settings these:
+```xml
+<system.webServer>
+  <urlCompression doStaticCompression="false" doDynamicCompression="true" />
+</system.webServer>
+```
 
-| Key                          | Values                              | IIS setting          |
-|------------------------------|-------------------------------------|----------------------|
-| `DD_RUM_INJECTION_STRATEGY`  | `head_close_tag`, `head_open_tag`   | `injectionStrategy`  |
-| `DD_RUM_INJECT_STATIC_FILES` | `true`, `false`                     | `injectStaticFiles`  |
-| `DD_RUM_IIS_LOG_LEVEL`       | `error`, `info`, `debug`            | `logLevel`           |
+With URL Rewrite + ARR as a reverse proxy, IIS forwards the client's `Accept-Encoding` header. A
+backend that compresses its responses then sends compressed HTML, which goes out untouched. Turn
+compression off on the backend and dynamic compression on in the proxy site, as above: the proxy
+injects the snippet, then compresses the page.
+
+If the backend must keep compression, clear `Accept-Encoding` in the existing proxy rules for the
+HTML routes: add this block inside each `<rule>`, and keep its match, conditions and action. The
+backend then sends uncompressed HTML and the snippet is injected, but IIS does not compress the
+response to the client, even with dynamic compression on. Putting the header back with an outbound rule, as in
+[dealing with 500.52 status codes](https://learn.microsoft.com/en-us/archive/blogs/friis/iis-with-url-rewrite-as-a-reverse-proxy-part-2-dealing-with-500-52-status-codes),
+does not change that.
+
+```xml
+<serverVariables>
+  <set name="HTTP_ACCEPT_ENCODING" value="" />
+</serverVariables>
+```
+
+URL Rewrite only sets a server variable it is allowed to. Allow this one once per site:
+
+```powershell
+& "$env:windir\system32\inetsrv\appcmd.exe" set config "My Site" `
+  -section:system.webServer/rewrite/allowedServerVariables "/+[name='HTTP_ACCEPT_ENCODING']" `
+  /commit:apphost
+```
+
+### Stable configuration
+
+The module also reads RUM settings from the Datadog Agent stable configuration, so RUM can be
+enabled with no `datadogRum` section. It reads two files:
+
+- `C:\ProgramData\Datadog\application_monitoring.yaml` (local)
+- `C:\ProgramData\Datadog\managed\datadog-agent\stable\application_monitoring.yaml` (managed by
+  Fleet Automation, wins over the local file)
 
 ```yaml
 apm_configuration_default:
-  DD_RUM_APPLICATION_ID: <application id>
-  DD_RUM_CLIENT_TOKEN: <client token>
-  DD_RUM_INJECTION_STRATEGY: head_open_tag
+  DD_RUM_APPLICATION_ID: "<DATADOG_APPLICATION_ID>"
+  DD_RUM_CLIENT_TOKEN: "<DATADOG_CLIENT_TOKEN>"
+  DD_RUM_SITE: "<DATADOG_SITE>"
 ```
 
-A change to these files takes effect when the worker recycles. An `option` whose value does not
-fit its type, such as a non-numeric `sessionSampleRate`, is skipped and logged; the rest still
-apply.
+The supported keys are the same as for the other servers: `DD_RUM_ENABLED`,
+`DD_RUM_MAJOR_VERSION`, `DD_RUM_APPLICATION_ID`, `DD_RUM_CLIENT_TOKEN`, `DD_RUM_SITE`,
+`DD_RUM_SERVICE`, `DD_RUM_ENVIRONMENT`, `DD_RUM_VERSION`, `DD_RUM_SESSION_SAMPLE_RATE`,
+`DD_RUM_SESSION_REPLAY_SAMPLE_RATE`, `DD_RUM_TRACK_USER_INTERACTIONS`, `DD_RUM_TRACK_RESOURCES`,
+`DD_RUM_TRACK_LONG_TASKS`, `DD_RUM_DEFAULT_PRIVACY_LEVEL` and `DD_RUM_REMOTE_CONFIGURATION_ID`.
+Rules match the `iis` language.
+
+How the two sources combine:
+
+- `DD_RUM_ENABLED: false` in stable configuration always disables RUM, even with
+  `enabled="true"` in the `datadogRum` section.
+- `enabled="false"` in the `datadogRum` section disables RUM for that path.
+- Otherwise each `option` of the `datadogRum` section, and its `version` attribute, win over the
+  matching stable configuration key.
+- If the stable configuration is invalid, a path with `option` values or a `version` uses only
+  them, so they must then be complete on their own. A path with neither is not injected.
+
+Each IIS worker process reads the files once, when it starts. Recycle the application pools to
+apply a change.
+
+Sites set up by older versions of `New-Datadog-RUMConfiguration` have `version="6"` in their
+`datadogRum` section, which hides `DD_RUM_MAJOR_VERSION`. Run the command again, or remove the
+attribute, to let stable configuration choose the version. The command keeps any other version.
 
 ## Build/installation steps
 1. Configure the project

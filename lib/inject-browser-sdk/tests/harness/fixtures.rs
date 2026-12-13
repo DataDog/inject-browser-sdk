@@ -471,6 +471,23 @@ pub fn regressions() -> Vec<Fixture> {
                 "<html><head>{OPEN}<meta http-equiv=\"\u{feff}X-UA-Compatible\" content=IE=edge>{CLOSE}</head>"
             ),
         ),
+        // A byte order mark starting an attribute name is part of it: no `charset` attribute.
+        Fixture::new(
+            "byte-order-mark-in-attribute-name",
+            format!("<html><head>{OPEN}<meta \u{feff}charset=utf-8>{CLOSE}</head>"),
+        ),
+        // A `#` only starts a numeric reference's name: `&#32#32` is a space, then text, which
+        // closes the head before the `X-UA-Compatible` meta.
+        Fixture::new(
+            "numeric-reference-followed-by-number-sign",
+            format!("<html><head><meta charset=utf-8>{OPEN}&#32{CLOSE}#32{XUA}</head>"),
+        ),
+        // An empty attribute value ends a raw text element's start tag at its `>`, past a quoted
+        // value holding one.
+        Fixture::new(
+            "empty-attribute-value-after-quoted-greater-than",
+            format!("<html><head>{OPEN}<script src=\"a>b\" c=><c>;</script>{CLOSE}</head>"),
+        ),
         // An empty attribute value ends a raw text element's start tag at its `>`, after a `/` too.
         Fixture::new(
             "empty-attribute-value-after-slash",
@@ -563,6 +580,25 @@ pub fn regressions() -> Vec<Fixture> {
                 "<html><head>{OPEN}<title>t</title></body {}><p>",
                 "a".repeat(1100)
             ),
+        ),
+        // Found by html5ever's checks, see `check_tree`. A doctype of any name opens the document:
+        // the browser ignores one the snippet precedes, so a head whose start tag is omitted is
+        // walked from past it.
+        Fixture::new(
+            "doctype-not-named-html",
+            format!("<!DOCTYPE md>{OPEN}<title>t</title><html>{CLOSE}<p>"),
+        ),
+        // Foreign content closing the head ahead of any evidence: the `<html>` tag that follows is
+        // foreign content too, the snippet would be a MathML `<script>` there.
+        Fixture::new(
+            "foreign-content-closing-the-head-ahead-of-evidence",
+            "<math><html><head><title>t</title></head>",
+        ),
+        // So does a `<frameset>`: the browser drops the snippet in one, and ignores the
+        // `<textarea>` tag, the `<!--` that follows opening a comment.
+        Fixture::new(
+            "frameset-closing-the-head-ahead-of-evidence",
+            "<frameset><textarea><!--</textarea><body>-->",
         ),
     ];
 }

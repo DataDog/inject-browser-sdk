@@ -23,9 +23,9 @@
 //!
 //! This library has two mains concepts:
 //!
-//! * [`Snippet`], created by [`snippet_create_from_json`] by providing a configuration
-//!   formatted as JSON. `Snippet` are generally created once at the start of the process. Multiple
-//!   instances can be created if multiple configuration are being used.
+//! * [`Snippet`] holds the SDK initialization script for one configuration.
+//!   Create it from JSON or build it from native [`SnippetConfig`] options
+//!   and optional [`StableConfig`] defaults. Reuse it across requests.
 //!
 //! * [`Injector`], created by [`injector_create`] by providing a `Snippet` instance. One
 //!   [Injector] instance is usually created for each HTTP response where we want to inject the
@@ -36,8 +36,8 @@
 //! 1. Gather the SDK configuration values provided by the customer (ex: passed as environment
 //!    variables, configuration file…)
 //!
-//! 2. Call [`snippet_create_from_json`] to create a [`Snippet`] instance based on the
-//!    configuration.
+//! 2. Call [`snippet_create_from_json`] or [`snippet_config_build`]
+//!    to create a [`Snippet`]. Skip injection when `rum_enabled` is [`RUM_ENABLED_FALSE`].
 //!
 //! 3. Ensure the snippet creation succeeded by checking the [`Snippet::error_code`]. If it is
 //!    different than `0`, skip the injection altogether. A user-friendly error message is provided

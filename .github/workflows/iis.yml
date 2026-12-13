@@ -57,6 +57,14 @@ jobs:
           path: injector_IIS/build
       - name: Run Unit Tests
         run: .\injector_IIS\build\test\unittests\iis_injector_tests.exe
+      - name: Run Fleet Package Tests
+        run: |
+          docker run --isolation=hyperv --entrypoint powershell `
+          -v ${pwd}:C:\inject-browser-sdk `
+          datadog/docker-library:rum-auto-instrumentation-windows-iis-latest `
+          -NoProfile -ExecutionPolicy Bypass -File `
+          C:\inject-browser-sdk\injector_IIS\test\fleet_tests\Test-FleetPackage.ps1
+          exit $LASTEXITCODE
       - name: Install Dependencies
         run: |
           choco install -y wixtoolset

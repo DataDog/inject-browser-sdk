@@ -23,6 +23,8 @@ class GlobalModule final : public CGlobalModule {
   HTTP_MODULE_ID module_id_;
   IHttpServer* server_;
   std::shared_ptr<Logger> logger_;
+  // Read once per worker: a change takes an application pool recycle.
+  std::unique_ptr<StableConfig, decltype(&stable_config_cleanup)> stable_config_;
   std::map<std::wstring, ModuleContext*> configurations_;
 
  public:

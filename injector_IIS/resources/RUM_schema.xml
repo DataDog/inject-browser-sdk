@@ -12,8 +12,9 @@
 <configSchema>
   <sectionSchema name="system.webServer/datadogRum">
     <attribute name="enabled" type="bool" defaultValue="true" />
+    <!-- 0 means unset: stable configuration or the module picks the version. -->
     <!-- NOTE(@dmehala): arbitrarily set an upper bound because it is mandatory. -->
-    <attribute name="version" type="int" defaultValue="6" validationType="integerRange" validationParameter="5,1000"/>
+    <attribute name="version" type="int" defaultValue="0" validationType="integerRange" validationParameter="0,1000"/>
 
     <!-- Where the snippet is injected. Values mirror the InjectionStrategy enumerators. -->
     <attribute name="injectionStrategy" type="enum" defaultValue="headCloseTag">

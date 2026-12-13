@@ -41,7 +41,6 @@ target_link_libraries(
   GTest::gmock
   GTest::gtest
   GTest::gtest_main
-  rapidjson
   oleaut32)
 
 if (NOT CMAKE_CROSSCOMPILING)

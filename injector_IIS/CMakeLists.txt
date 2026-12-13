@@ -63,7 +63,7 @@ FetchContent_Declare(
 # Set any global configuration variables such as `Rust_TOOLCHAIN` before this line!
 FetchContent_MakeAvailable(Corrosion)
 
-# rapidjson: unit tests only. The DLL must not link it.
+# rapidjson
 FetchContent_Declare(
   rapidjson
   GIT_REPOSITORY https://github.com/Tencent/rapidjson.git
@@ -124,23 +124,6 @@ target_sources(iis_injector-objects
     ${CMAKE_BINARY_DIR}/generated/version.cpp
 )
 
-find_program(MC mc)
-
-if (MC STREQUAL "MC-NOTFOUND")
-  message(WARNING "mc not found. Can't compile the message text")
-else ()
-  add_custom_command(
-    OUTPUT ${CMAKE_BINARY_DIR}/generated/event_provider.rc
-    COMMAND mc -h ${CMAKE_CURRENT_SOURCE_DIR}/src -r ${CMAKE_BINARY_DIR}/generated ${CMAKE_CURRENT_SOURCE_DIR}/src/event_provider.mc
-    COMMENT "Compiling message text"
-  )
-
-  target_sources(iis_injector-objects
-    PRIVATE
-      ${CMAKE_BINARY_DIR}/generated/event_provider.rc
-  )
-endif()
-
 target_include_directories(iis_injector-objects
   PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -177,7 +160,7 @@ endif ()
 
 target_link_libraries(iis_injector-objects
   PUBLIC
-  inject_browser_sdk_ffi dd-trace-cpp::static
+  inject_browser_sdk_ffi dd-trace-cpp::static rapidjson
   ws2_32.lib
   oleaut32.lib)
 

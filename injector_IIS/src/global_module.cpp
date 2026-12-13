@@ -17,10 +17,20 @@ namespace datadog::rum {
 
 GlobalModule::GlobalModule(IHttpServer* server, DWORD server_version,
                            std::shared_ptr<Logger> logger)
-    : server_(server), logger_(std::move(logger)) {
+    : server_(server),
+      logger_(std::move(logger)),
+      stable_config_(stable_config_read("iis", false), &stable_config_cleanup) {
   assert(server_ != nullptr);
 
   update_server_log_level();
+
+  if (stable_config_->error_code != 0) {
+    logger_->error(
+        std::format("Failed to read stable configuration: {}", stable_config_->error_message));
+  } else {
+    logger_->info(stable_config_->is_empty ? "No stable configuration for this worker"
+                                           : "Stable configuration read");
+  }
 
   // TODO(@dmehala): Add `rum` product in `app-started` event.
   datadog::telemetry::Configuration cfg;
@@ -71,6 +81,7 @@ GlobalModule::OnGlobalApplicationStart(IHttpApplicationStartProvider* provider) 
   auto ctx = std::make_unique<ModuleContext>();
   ctx->logger = logger_.get();
   ctx->server = server_;
+  ctx->stable_config = stable_config_.get();
 
   auto* app = provider->GetApplication();
   if (app == nullptr) {

@@ -107,7 +107,7 @@ class Environment : public testing::Environment {
                              datadog::tracing::HTTPClient::URL{"http", "localhost:8126", "", ""});
   }
 
-  // Returns the injection counts since the last call, one per increment.
+  // Returns the injection and config.invalid counts since the last call, one per increment.
   std::vector<Count> take() {
     client_->bodies.clear();
     scheduler_->tasks.at(metrics_interval_)();
@@ -127,7 +127,7 @@ class Environment : public testing::Environment {
         }
         for (const auto& series : message["payload"]["series"].GetArray()) {
           Count count{series["metric"].GetString(), {}};
-          if (!count.metric.starts_with("injection.")) {
+          if (!count.metric.starts_with("injection.") && count.metric != "config.invalid") {
             continue;
           }
           if (series.HasMember("tags")) {
@@ -162,12 +162,23 @@ inline void reset() { environment->take(); }
 inline std::vector<std::string> take_counts() {
   std::vector<std::string> described;
   for (const Count& count : environment->take()) {
+    if (!count.metric.starts_with("injection.")) {
+      continue;
+    }
     EXPECT_TRUE(count.has_tag_starting_with("application_id:")) << count.describe();
     EXPECT_TRUE(count.has_tag_starting_with("remote_config_used:")) << count.describe();
     described.push_back(count.describe());
   }
   std::sort(described.begin(), described.end());
   return described;
+}
+
+// Returns how many times config.invalid was counted since the last call.
+inline size_t take_config_invalid_count() {
+  const std::vector<Count> counts = environment->take();
+  return static_cast<size_t>(std::count_if(counts.begin(), counts.end(), [](const Count& count) {
+    return count.metric == "config.invalid";
+  }));
 }
 
 }  // namespace telemetry_spy

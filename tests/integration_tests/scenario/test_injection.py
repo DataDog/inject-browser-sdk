@@ -99,12 +99,19 @@ def __assert_injected_once(page, body, at=None):
         assert earliest <= at <= prefix, f"injected at {earliest}..{prefix}, expected {at}"
 
 
-@pytest.mark.parametrize("path", ["/index.html", "/large.html"])
+@pytest.mark.parametrize(
+    "path", ["/index.html", "/large.html", "/small.html", "/head_past_first_read.html"]
+)
 def test_injection_static_html_file(path):
     """
     Verify the RUM Browser SDK is injected on:
       - small page (10-20 KiB)
       - large HTML page (1-2 MiB)
+      - page under 1 KiB
+      - page whose </head> is past the first 16 KiB
+
+    The last two are requested only here: IIS serves the first request for a
+    file from an unbuffered handle, which only reads whole sectors.
 
     Reason: Some web-servers process requests by chunk, while others
     have access to the full HTML page during the injection.

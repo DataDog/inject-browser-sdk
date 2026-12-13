@@ -22,6 +22,8 @@ struct ModuleContext final : public IHttpStoredContext {
   Snippet* snippet = nullptr;
   Logger* logger = nullptr;
   IHttpServer* server = nullptr;
+  // Owned by GlobalModule, which always sets it. Null reads web.config alone.
+  const StableConfig* stable_config = nullptr;
   std::string application_id_tag;
   std::string remote_config_tag;
   // Where the snippet is injected, resolved from the `datadogRum` section and applied when the

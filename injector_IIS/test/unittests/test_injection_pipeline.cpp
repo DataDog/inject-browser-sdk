@@ -11,7 +11,6 @@
 // Uses mock IAppHost* COM interfaces to feed configuration, and a mock
 // HTTP response containing an HTML body with <head></head>.
 
-#include "config_reader.h"
 #include "entrypoint.h"
 #include "http_module.h"
 #include "module_context.h"
@@ -20,6 +19,8 @@
 #include "gtest/gtest.h"
 
 #include <array>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <optional>
@@ -43,7 +44,6 @@ using ::testing::StrEq;
 class MockAppHostProperty : public IAppHostProperty {
   BSTR name_;
   VARIANT value_;
-  bool schema_default_ = false;
 
  public:
   MockAppHostProperty(LPCWSTR name, VARIANT val) : value_(val) { name_ = SysAllocString(name); }
@@ -63,7 +63,6 @@ class MockAppHostProperty : public IAppHostProperty {
   ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
   ULONG STDMETHODCALLTYPE Release() override { return 1; }
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void**) override { return E_NOINTERFACE; }
-  void SetSchemaDefault(bool value) { schema_default_ = value; }
 
   HRESULT STDMETHODCALLTYPE get_Name(BSTR* pName) override {
     *pName = SysAllocString(name_);
@@ -74,13 +73,7 @@ class MockAppHostProperty : public IAppHostProperty {
   }
   HRESULT STDMETHODCALLTYPE put_Value(VARIANT) override { return E_NOTIMPL; }
   HRESULT STDMETHODCALLTYPE get_Schema(IAppHostPropertySchema**) override { return E_NOTIMPL; }
-  HRESULT STDMETHODCALLTYPE GetMetadata(BSTR name, VARIANT* out) override {
-    if (_wcsicmp(name, L"isDefaultValue") != 0) return E_NOTIMPL;
-    VariantInit(out);
-    out->vt = VT_BOOL;
-    out->boolVal = schema_default_ ? VARIANT_TRUE : VARIANT_FALSE;
-    return S_OK;
-  }
+  HRESULT STDMETHODCALLTYPE GetMetadata(BSTR, VARIANT*) override { return E_NOTIMPL; }
   HRESULT STDMETHODCALLTYPE SetMetadata(BSTR, VARIANT) override { return E_NOTIMPL; }
   HRESULT STDMETHODCALLTYPE get_Exception(IAppHostPropertyException**) override {
     return E_NOTIMPL;
@@ -188,7 +181,7 @@ class MockElementCollection : public IAppHostElementCollection {
 // Root datadogRum config element — configurable enabled, version, options.
 class MockRumConfigElement : public IAppHostElement {
   MockAppHostProperty enabled_prop_;
-  MockAppHostProperty version_prop_;
+  std::optional<MockAppHostProperty> version_prop_;
   // Unset by default, so the case every other test exercises really does go through the
   // "attribute missing" path.
   std::optional<MockAppHostProperty> injection_strategy_prop_;
@@ -201,9 +194,8 @@ class MockRumConfigElement : public IAppHostElement {
  public:
   // Configurable constructor.
   MockRumConfigElement(bool enabled, std::vector<std::pair<LPCWSTR, LPCWSTR>> opts)
-      : enabled_prop_(L"enabled", bool_variant(enabled)),
-        version_prop_(L"version", int_variant(5)),
-        collection_(options_) {
+      : enabled_prop_(L"enabled", bool_variant(enabled)), collection_(options_) {
+    SetVersion(5);
     options_.reserve(opts.size());
     for (auto& [k, v] : opts) {
       options_.emplace_back(k, v);
@@ -223,8 +215,8 @@ class MockRumConfigElement : public IAppHostElement {
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void**) override { return E_NOINTERFACE; }
   void SetCollectionResult(HRESULT hr) { collection_result_ = hr; }
   void SetEnabledPropertyMissing(bool missing) { enabled_lookup_fails_ = missing; }
-  void SetEnabledIsSchemaDefault(bool value) { enabled_prop_.SetSchemaDefault(value); }
-  void SetVersionIsSchemaDefault(bool value) { version_prop_.SetSchemaDefault(value); }
+  // 0 is the schema default: no version set.
+  void SetVersion(int version) { version_prop_.emplace(L"version", int_variant(version)); }
   void SetInjectionStrategy(InjectionStrategy strategy) {
     injection_strategy_prop_.emplace(L"injectionStrategy", int_variant(static_cast<int>(strategy)));
   }
@@ -260,7 +252,7 @@ class MockRumConfigElement : public IAppHostElement {
       return S_OK;
     }
     if (_wcsicmp(bstrName, L"version") == 0) {
-      *ppProperty = &version_prop_;
+      *ppProperty = &*version_prop_;
       return S_OK;
     }
     if (injection_strategy_prop_ && _wcsicmp(bstrName, L"injectionStrategy") == 0) {
@@ -1123,10 +1115,11 @@ TEST(InjectionPipeline, ChunkNeitherInMemoryNorAFileIsNotInjected) {
 }
 
 // A static file as IIS serves one: a single chunk with the whole file as its range, through a
-// handle opened for overlapped I/O.
+// handle opened with `flags`.
 class StaticFile {
  public:
-  explicit StaticFile(std::string content) : content_(std::move(content)) {
+  explicit StaticFile(std::string content, DWORD flags = FILE_FLAG_OVERLAPPED)
+      : content_(std::move(content)) {
     wchar_t dir[MAX_PATH];
     wchar_t path[MAX_PATH];
     EXPECT_NE(GetTempPathW(MAX_PATH, dir), 0U);
@@ -1138,8 +1131,8 @@ class StaticFile {
     EXPECT_TRUE(
         WriteFile(writer, content_.data(), static_cast<DWORD>(content_.size()), &written, nullptr));
     CloseHandle(writer);
-    handle_ = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                          FILE_FLAG_OVERLAPPED, nullptr);
+    handle_ =
+        CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, flags, nullptr);
     EXPECT_NE(handle_, INVALID_HANDLE_VALUE);
   }
   StaticFile(const StaticFile&) = delete;
@@ -1228,29 +1221,35 @@ TEST(InjectionPipeline, StaticFiles) {
       {"head past the first read",
        "<!DOCTYPE html><html><head>" + inline_script + "</head><body>" + body, 64 * 1024},
   };
-  for (const Case& test_case : cases) {
-    SCOPED_TRACE(test_case.name);
-    ModuleUnderTest module;
-    const StaticFile file(test_case.content);
-    PreparedChunkedResponse pr;
-    serveStaticFile(module, file, pr);
+  // IIS opens a file unbuffered when it does not serve it from its cache, as on the first request
+  // for it.
+  for (const DWORD flags :
+       {DWORD{FILE_FLAG_OVERLAPPED}, DWORD{FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING}}) {
+    for (const Case& test_case : cases) {
+      SCOPED_TRACE(std::string(test_case.name) +
+                   ((flags & FILE_FLAG_NO_BUFFERING) != 0 ? ", unbuffered" : ""));
+      ModuleUnderTest module;
+      const StaticFile file(test_case.content, flags);
+      PreparedChunkedResponse pr;
+      serveStaticFile(module, file, pr);
 
-    const std::string served = file.body(pr.raw);
-    const size_t head_end = file.content().find("</head>");
-    ASSERT_GT(served.size(), file.content().size());
-    const size_t snippet_length = served.size() - file.content().size();
-    EXPECT_EQ(served.substr(0, head_end), file.content().substr(0, head_end));
-    EXPECT_NE(served.substr(head_end, snippet_length).find("DD_RUM"), std::string::npos);
-    EXPECT_EQ(served.substr(head_end + snippet_length), file.content().substr(head_end));
+      const std::string served = file.body(pr.raw);
+      const size_t head_end = file.content().find("</head>");
+      ASSERT_GT(served.size(), file.content().size());
+      const size_t snippet_length = served.size() - file.content().size();
+      EXPECT_EQ(served.substr(0, head_end), file.content().substr(0, head_end));
+      EXPECT_NE(served.substr(head_end, snippet_length).find("DD_RUM"), std::string::npos);
+      EXPECT_EQ(served.substr(head_end + snippet_length), file.content().substr(head_end));
 
-    const auto& last = pr.raw.pEntityChunks[pr.raw.EntityChunkCount - 1];
-    if (test_case.rest_from) {
-      ASSERT_EQ(last.DataChunkType, HttpDataChunkFromFileHandle);
-      EXPECT_EQ(last.FromFileHandle.ByteRange.StartingOffset.QuadPart, *test_case.rest_from);
-      EXPECT_EQ(last.FromFileHandle.ByteRange.Length.QuadPart,
-                file.content().size() - *test_case.rest_from);
-    } else {
-      EXPECT_EQ(last.DataChunkType, HttpDataChunkFromMemory);
+      const auto& last = pr.raw.pEntityChunks[pr.raw.EntityChunkCount - 1];
+      if (test_case.rest_from) {
+        ASSERT_EQ(last.DataChunkType, HttpDataChunkFromFileHandle);
+        EXPECT_EQ(last.FromFileHandle.ByteRange.StartingOffset.QuadPart, *test_case.rest_from);
+        EXPECT_EQ(last.FromFileHandle.ByteRange.Length.QuadPart,
+                  file.content().size() - *test_case.rest_from);
+      } else {
+        EXPECT_EQ(last.DataChunkType, HttpDataChunkFromMemory);
+      }
     }
   }
 }
@@ -2862,73 +2861,321 @@ TEST(InjectionPipeline, MissingEnabledAttributePreservesExistingConfig) {
   mod.global->Terminate();
 }
 
-RumConfig read_default_site(MockRumConfigElement& config) {
-  MockAdminManager admin(&config);
-  const MockServer server;
-  EXPECT_CALL(server, GetAdminManager()).WillRepeatedly(Return(&admin));
-  Logger logger;
-  const auto result = read_conf(server, L"MACHINE/WEBROOT/APPHOST/Default Web Site", logger);
-  EXPECT_EQ(result.status, ReadConfStatus::Ok);
-  return result.config.value_or(RumConfig{});
+// ---------------------------------------------------------------------------
+// Stable configuration
+// ---------------------------------------------------------------------------
+
+// The local stable configuration file, written for one test. The module reads it when it
+// registers. Under wine, C:\ProgramData is in the wine prefix.
+class StableConfigFile {
+ public:
+  static std::filesystem::path path() {
+    return R"(C:\ProgramData\Datadog\application_monitoring.yaml)";
+  }
+
+  // An existing file belongs to a real Agent: tests skip rather than overwrite it.
+  static bool exists() { return std::filesystem::exists(path()); }
+
+  explicit StableConfigFile(const std::string& yaml) {
+    std::filesystem::create_directories(path().parent_path());
+    std::ofstream(path()) << yaml;
+  }
+  ~StableConfigFile() { std::filesystem::remove(path()); }
+  StableConfigFile(const StableConfigFile&) = delete;
+  StableConfigFile& operator=(const StableConfigFile&) = delete;
+};
+
+constexpr const char* k_stable_credentials =
+    "apm_configuration_default:\n"
+    "  DD_RUM_APPLICATION_ID: stable-app-id\n"
+    "  DD_RUM_CLIENT_TOKEN: stable-client-token\n"
+    "  DD_RUM_SERVICE: stable-service\n"
+    "  DD_RUM_ENVIRONMENT: stable-env\n";
+
+// The stable credentials plus one `KEY: value` line.
+static std::string stable_with(const char* line) {
+  return std::string(k_stable_credentials) + "  " + line + "\n";
 }
 
-// Schema defaults are set by no web.config, so they leave stable configuration in force.
-TEST(InjectionPipeline, SchemaDefaultsAreNotExplicitValues) {
-  MockRumConfigElement config;
-  config.SetEnabledIsSchemaDefault(true);
-  config.SetVersionIsSchemaDefault(true);
+// The page the module serves for `app` at `path`: injected when the path has a snippet.
+static std::string servedPage(const RegisteredModule& mod, MockAppWithContext& app,
+                              LPCWSTR path = L"MACHINE/WEBROOT/APPHOST/Default Web Site") {
+  CHttpModule* httpMod = nullptr;
+  EXPECT_EQ(mod.factory->GetHttpModule(&httpMod, nullptr), S_OK);
 
-  const auto result = read_default_site(config);
-  EXPECT_FALSE(result.enabled);
-  EXPECT_FALSE(result.version);
-  EXPECT_FALSE(result.injection_strategy);
-  EXPECT_FALSE(result.inject_static_files);
-  EXPECT_EQ(result.sdk_options.at("applicationId"), "test-app-id");
+  MockHttpContext httpCtx;
+  MockHttpResponse httpResp;
+  MockMetadataInfo metadata(path);
+  PreparedResponse pr;
+  setupHtmlResponse(httpCtx, httpResp, &app, &metadata, pr,
+                    "<html><head></head><body>Hello</body></html>");
+  EXPECT_CALL(httpResp, SetHeader(Matcher<PCSTR>(StrEq(k_injection_header)), _, _, _))
+      .WillRepeatedly(Return(S_OK));
+  EXPECT_CALL(httpResp, Flush(_, _, _, _)).WillRepeatedly(Return(S_OK));
+
+  httpMod->OnSendResponse(&httpCtx, nullptr);
+  return responseBody(pr.raw);
 }
 
-// Values a web.config sets override stable configuration.
-TEST(InjectionPipeline, ExplicitValuesOverrideStableConfiguration) {
-  MockRumConfigElement config;
-  config.SetInjectionStrategy(InjectionStrategy::HeadOpenTag);
-  config.SetInjectStaticFiles(false);
+TEST(StableConfiguration, WebConfigAndStableConfigurationCombine) {
+  if (StableConfigFile::exists()) GTEST_SKIP() << "a stable configuration file already exists";
 
-  const auto result = read_default_site(config);
-  EXPECT_EQ(result.enabled, true);
-  EXPECT_EQ(result.version, 5);
-  EXPECT_EQ(result.injection_strategy, InjectionStrategy::HeadOpenTag);
-  EXPECT_EQ(result.inject_static_files, false);
+  struct TestCase {
+    std::string name;
+    std::string yaml;  // Empty: no stable configuration file.
+    bool options;      // Whether web.config sets the default test options.
+    int version;       // The web.config `version` attribute, 0 when unset.
+    // Substrings of the served page. Empty: the page is not injected.
+    std::vector<std::string> expected;
+    bool enabled = true;  // The web.config `enabled` attribute, when `options` is false.
+  };
+  const std::string invalid_yaml = "apm_configuration_default: [unclosed\n";
+  // clang-format off
+  const std::vector<TestCase> cases = {
+      {"stable configuration alone", k_stable_credentials, false, 0,
+       {"stable-app-id", "stable-service"}},
+      {"web.config options win, stable configuration fills the gaps", k_stable_credentials, true, 0,
+       {"test-app-id", "test-service", "stable-env"}},
+      {"stable opt-out wins over enabled", stable_with("DD_RUM_ENABLED: false"), true, 0, {}},
+      {"stable opt-out alone", stable_with("DD_RUM_ENABLED: false"), false, 0, {}},
+      {"stable version when web.config has none", stable_with("DD_RUM_MAJOR_VERSION: 5"), false, 0,
+       {"/v5/"}},
+      {"web.config version wins", stable_with("DD_RUM_MAJOR_VERSION: 5"), false, 6,
+       {"/v6/", "stable-app-id"}},
+      {"default version", k_stable_credentials, false, 0, {"/v6/"}},
+      {"web.config alone", "", true, 0, {"test-app-id", "/v6/"}},
+      {"invalid stable configuration falls back to web.config", invalid_yaml, true, 0,
+       {"test-app-id", "/v6/"}},
+      {"invalid stable configuration without web.config", invalid_yaml, false, 0, {}},
+      {"invalid stable configuration with only a web.config version", invalid_yaml, false, 6, {}},
+      {"invalid stable value falls back to web.config", stable_with("DD_RUM_MAJOR_VERSION: abc"),
+       true, 0, {"test-app-id", "/v6/"}},
+      {"invalid stable value without web.config", stable_with("DD_RUM_MAJOR_VERSION: abc"), false,
+       0, {}},
+      {"stable configuration file without settings", "# no settings\n", false, 0, {}},
+      {"web.config enabled=false wins over stable configuration", k_stable_credentials, false, 0,
+       {}, false},
+      {"no configuration at all", "", false, 0, {}},
+  };
+  // clang-format on
+
+  for (const auto& test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+
+    std::optional<StableConfigFile> stable;
+    if (!test_case.yaml.empty()) stable.emplace(test_case.yaml);
+
+    std::optional<MockRumConfigElement> rumConfig;
+    if (test_case.options) {
+      rumConfig.emplace();
+    } else {
+      rumConfig.emplace(test_case.enabled, std::vector<std::pair<LPCWSTR, LPCWSTR>>{});
+    }
+    rumConfig->SetVersion(test_case.version);
+    MockAdminManager adminManager(&*rumConfig);
+    MockServer mockServer;
+    EXPECT_CALL(mockServer, GetAdminManager()).WillRepeatedly(Return(&adminManager));
+
+    const auto mod = registerModule(mockServer);
+    MockAppWithContext app;
+    MockAppStartProvider appStart(app);
+    ASSERT_EQ(mod.global->OnGlobalApplicationStart(&appStart), GL_NOTIFICATION_CONTINUE);
+
+    auto* ctx =
+        static_cast<ModuleContext*>(app.GetModuleContextContainer()->GetModuleContext(nullptr));
+    ASSERT_NE(ctx, nullptr);
+    const std::string page = servedPage(mod, app);
+    if (test_case.expected.empty()) {
+      EXPECT_EQ(ctx->snippet, nullptr);
+      EXPECT_EQ(page.find("DD_RUM"), std::string::npos) << page;
+    }
+    for (const auto& expected : test_case.expected) {
+      EXPECT_NE(page.find(expected), std::string::npos) << expected << " not in:\n" << page;
+    }
+
+    mod.factory->Terminate();
+    mod.global->Terminate();
+  }
 }
 
-// An option whose value does not fit its type is skipped, and the rest still configure RUM.
-TEST(InjectionPipeline, InvalidOptionValueIsSkipped) {
-  MockRumConfigElement config(true, {{L"applicationId", L"test-app-id"},
-                                     {L"clientToken", L"test-client-token"},
-                                     {L"sessionSampleRate", L"not-a-number"}});
-  MockAdminManager admin(&config);
-  const MockServer server;
-  EXPECT_CALL(server, GetAdminManager()).WillRepeatedly(Return(&admin));
-  Logger logger;
-  ModuleContext ctx;
+// The tags come from stable configuration when web.config does not set them.
+TEST(StableConfiguration, TagsFromStableConfiguration) {
+  if (StableConfigFile::exists()) GTEST_SKIP() << "a stable configuration file already exists";
+  StableConfigFile stable(std::string(k_stable_credentials) +
+                          "  DD_RUM_REMOTE_CONFIGURATION_ID: stable-remote-config\n");
 
-  update_module_context(ctx, server, L"MACHINE/WEBROOT/APPHOST/Default Web Site", logger);
+  MockRumConfigElement rumConfig(true, {});
+  rumConfig.SetVersion(0);
+  MockAdminManager adminManager(&rumConfig);
+  MockServer mockServer;
+  EXPECT_CALL(mockServer, GetAdminManager()).WillRepeatedly(Return(&adminManager));
 
-  ASSERT_NE(ctx.snippet, nullptr);
-  EXPECT_EQ(ctx.snippet->error_code, 0);
-  EXPECT_EQ(ctx.application_id_tag, "application_id:test-app-id");
+  const auto mod = registerModule(mockServer);
+  MockAppWithContext app;
+  MockAppStartProvider appStart(app);
+  ASSERT_EQ(mod.global->OnGlobalApplicationStart(&appStart), GL_NOTIFICATION_CONTINUE);
+
+  auto* ctx =
+      static_cast<ModuleContext*>(app.GetModuleContextContainer()->GetModuleContext(nullptr));
+  ASSERT_NE(ctx, nullptr);
+  EXPECT_EQ(ctx->application_id_tag, "application_id:stable-app-id");
+  EXPECT_EQ(ctx->remote_config_tag, "remote_config_used:true");
+
+  mod.factory->Terminate();
+  mod.global->Terminate();
 }
 
-// Without web.config options or stable configuration there is nothing to inject.
-TEST(InjectionPipeline, NoConfigurationClearsTheSnippet) {
-  MockRumConfigElement config(true, {});
-  config.SetEnabledIsSchemaDefault(true);
-  config.SetVersionIsSchemaDefault(true);
-  MockAdminManager admin(&config);
-  const MockServer server;
-  EXPECT_CALL(server, GetAdminManager()).WillRepeatedly(Return(&admin));
-  Logger logger;
-  ModuleContext ctx;
+// Each invalid configuration is counted once. Missing configuration is not counted.
+TEST(StableConfiguration, ConfigInvalidCounts) {
+  if (StableConfigFile::exists()) GTEST_SKIP() << "a stable configuration file already exists";
 
-  update_module_context(ctx, server, L"MACHINE/WEBROOT/APPHOST/Default Web Site", logger);
+  using Options = std::vector<std::pair<LPCWSTR, LPCWSTR>>;
+  const Options valid{{L"applicationId", L"test-app-id"},
+                      {L"clientToken", L"test-client-token"},
+                      {L"site", L"datadoghq.com"}};
+  const Options invalid{{L"applicationId", L"test-app-id"},
+                        {L"clientToken", L"test-client-token"},
+                        {L"site", L"not-a-datadog-site"}};
 
-  EXPECT_EQ(ctx.snippet, nullptr);
+  struct TestCase {
+    std::string name;
+    std::optional<std::string> yaml;  // Null: no stable configuration file.
+    Options options;
+    size_t expected_count;
+    bool injected;
+  };
+  // clang-format off
+  const std::vector<TestCase> cases = {
+      {"invalid web.config", std::nullopt, invalid, 1, false},
+      {"invalid web.config with stable credentials", k_stable_credentials, invalid, 1, false},
+      {"invalid web.config with stable opt-out", stable_with("DD_RUM_ENABLED: false"), invalid, 0,
+       false},
+      {"invalid stable value with valid web.config", stable_with("DD_RUM_MAJOR_VERSION: abc"),
+       valid, 1, true},
+      {"invalid stable opt-out with valid web.config", stable_with("DD_RUM_ENABLED: maybe"), valid,
+       1, true},
+      {"no configuration at all", std::nullopt, {}, 0, false},
+      {"stable configuration file without settings", "# no settings\n", {}, 0, false},
+      // The shared library reports an empty file as invalid, unlike a file without RUM settings.
+      {"empty stable configuration file", std::string(), {}, 1, false},
+  };
+  // clang-format on
+
+  for (const auto& test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+
+    std::optional<StableConfigFile> stable;
+    if (test_case.yaml) stable.emplace(*test_case.yaml);
+
+    MockRumConfigElement rumConfig(true, test_case.options);
+    rumConfig.SetVersion(0);
+    MockAdminManager adminManager(&rumConfig);
+    MockServer mockServer;
+    EXPECT_CALL(mockServer, GetAdminManager()).WillRepeatedly(Return(&adminManager));
+
+    const auto mod = registerModule(mockServer);
+    MockAppWithContext app;
+    MockAppStartProvider appStart(app);
+    telemetry_spy::reset();
+    ASSERT_EQ(mod.global->OnGlobalApplicationStart(&appStart), GL_NOTIFICATION_CONTINUE);
+
+    auto* ctx =
+        static_cast<ModuleContext*>(app.GetModuleContextContainer()->GetModuleContext(nullptr));
+    ASSERT_NE(ctx, nullptr);
+    EXPECT_EQ(ctx->snippet != nullptr, test_case.injected);
+    EXPECT_EQ(telemetry_spy::take_config_invalid_count(), test_case.expected_count);
+
+    mod.factory->Terminate();
+    mod.global->Terminate();
+  }
+}
+
+// A location without web.config values uses stable configuration.
+TEST(StableConfiguration, PerLocationContextUsesStableConfiguration) {
+  if (StableConfigFile::exists()) GTEST_SKIP() << "a stable configuration file already exists";
+  StableConfigFile stable(k_stable_credentials);
+
+  MockRumConfigElement site;
+  site.SetVersion(0);
+  MockRumConfigElement blog(true, {});
+  blog.SetVersion(0);
+  std::map<std::wstring, MockRumConfigElement*> configs;
+  configs[L"MACHINE/WEBROOT/APPHOST/Default Web Site"] = &site;
+  configs[L"MACHINE/WEBROOT/APPHOST/Default Web Site/blog"] = &blog;
+  MockAdminManager adminManager(configs);
+  MockServer mockServer;
+  EXPECT_CALL(mockServer, GetAdminManager()).WillRepeatedly(Return(&adminManager));
+
+  const auto mod = registerModule(mockServer);
+  MockAppWithContext app(L"MACHINE/WEBROOT/APPHOST/Default Web Site");
+  MockAppStartProvider appStart(app);
+  ASSERT_EQ(mod.global->OnGlobalApplicationStart(&appStart), GL_NOTIFICATION_CONTINUE);
+
+  EXPECT_NE(servedPage(mod, app).find("test-app-id"), std::string::npos);
+  const std::string blog_page =
+      servedPage(mod, app, L"MACHINE/WEBROOT/APPHOST/Default Web Site/blog");
+  EXPECT_NE(blog_page.find("stable-app-id"), std::string::npos);
+
+  mod.factory->Terminate();
+  mod.global->Terminate();
+}
+
+// A configuration change rebuilds the snippet with the same rules as at start.
+TEST(StableConfiguration, ConfigurationChange) {
+  if (StableConfigFile::exists()) GTEST_SKIP() << "a stable configuration file already exists";
+
+  struct TestCase {
+    std::string name;
+    std::optional<std::string> yaml;  // Null: no stable configuration file.
+    std::vector<std::pair<LPCWSTR, LPCWSTR>> new_options;
+    bool keeps_snippet;  // Otherwise the snippet is cleared.
+  };
+  const std::vector<TestCase> cases = {
+      {"options removed without stable configuration", std::nullopt, {}, false},
+      {"invalid web.config with stable configuration",
+       k_stable_credentials,
+       {{L"applicationId", L"test-app-id"},
+        {L"clientToken", L"test-client-token"},
+        {L"site", L"not-a-datadog-site"}},
+       true},
+  };
+
+  for (const auto& test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+
+    std::optional<StableConfigFile> stable;
+    if (test_case.yaml) stable.emplace(*test_case.yaml);
+
+    MockRumConfigElement valid;
+    valid.SetVersion(0);
+    MockAdminManager adminManager(&valid);
+    MockServer mockServer;
+    EXPECT_CALL(mockServer, GetAdminManager()).WillRepeatedly(Return(&adminManager));
+
+    const auto mod = registerModule(mockServer);
+    MockAppWithContext app(L"MACHINE/WEBROOT/APPHOST/Default Web Site");
+    MockAppStartProvider appStart(app);
+    ASSERT_EQ(mod.global->OnGlobalApplicationStart(&appStart), GL_NOTIFICATION_CONTINUE);
+
+    auto* ctx =
+        static_cast<ModuleContext*>(app.GetModuleContextContainer()->GetModuleContext(nullptr));
+    ASSERT_NE(ctx, nullptr);
+    ASSERT_NE(ctx->snippet, nullptr);
+    auto* original_snippet = ctx->snippet;
+
+    MockRumConfigElement changed(true, test_case.new_options);
+    changed.SetVersion(0);
+    adminManager.SetConfig(&changed);
+    MockConfigChangeProvider configChange(L"MACHINE/WEBROOT/APPHOST/Default Web Site");
+    mod.global->OnGlobalConfigurationChange(&configChange);
+
+    if (test_case.keeps_snippet) {
+      EXPECT_EQ(ctx->snippet, original_snippet);
+    } else {
+      EXPECT_EQ(ctx->snippet, nullptr);
+    }
+
+    mod.factory->Terminate();
+    mod.global->Terminate();
+  }
 }

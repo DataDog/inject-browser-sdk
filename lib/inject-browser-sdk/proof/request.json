@@ -4,6 +4,7 @@
     "source_root": "../src/injector",
     "crate_root": "fsm.rs",
     "crate_name": "html_head_fsm",
+    "edition": "2021",
     "source_files": ["fsm.rs"]
   },
   "scope": {

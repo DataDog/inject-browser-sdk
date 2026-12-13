@@ -8,10 +8,12 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::mem;
 
+#[cfg(any(anneal, kani, test))]
 mod byte_search;
 mod encoding;
 mod fsm;
 mod parser;
+mod runs;
 
 use fsm::{check_charset_safety, CharsetVerdict, Strategy};
 use parser::{HeadPoint, HeadScanner, Placement};
@@ -698,12 +700,12 @@ impl<'snippet> Injector<'snippet> {
     fn charset_safe(&self, point: usize, ended: bool) -> Option<bool> {
         let (before, after) = self.prefix.split_at(point.min(self.prefix.len()));
         let declared_before =
-            point < DOCUMENT_CHARSET_SCAN_LIMIT && encoding::contains_encoding_declaration(before);
+            point < DOCUMENT_CHARSET_SCAN_LIMIT && parser::contains_encoding_declaration(before);
         let window_complete = self.prefix.len() >= DOCUMENT_CHARSET_SCAN_LIMIT || ended;
         let declared_after = point < DOCUMENT_CHARSET_SCAN_LIMIT
             && !declared_before
             && window_complete
-            && encoding::contains_encoding_declaration(after);
+            && parser::contains_encoding_declaration(after);
         return match check_charset_safety(
             point as u64,
             DOCUMENT_CHARSET_SCAN_LIMIT as u64,

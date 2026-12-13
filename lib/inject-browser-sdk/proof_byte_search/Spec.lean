@@ -80,6 +80,34 @@ noncomputable def isFirstSkipLen (cm : CallerMemory) (p : PtrVal) (len : Nat)
     (sv.bits.toNat < len → ∃ b : Nat, sliceByteNat? cm p sv.bits.toNat = some b ∧ pred b)
   | _ => False
 
+noncomputable def firstMatchProbe (cm : CallerMemory) (ptr : PtrVal) (len : Nat)
+    (delimiter : Nat → Prop) (count probe : Nat) : Prop :=
+  count ≤ len ∧
+  (count < len → ∃ byte, sliceByteNat? cm ptr count = some byte ∧ delimiter byte) ∧
+  (probe < count → ∃ byte, sliceByteNat? cm ptr probe = some byte ∧ ¬ delimiter byte)
+
+noncomputable def stepPrefix {State : Type} (cm : CallerMemory) (ptr : PtrVal)
+    (step : State → Nat → Option State) (initial : State) : Nat → Option State
+  | 0 => some initial
+  | index + 1 =>
+    match stepPrefix cm ptr step initial index, sliceByteNat? cm ptr index with
+    | some state, some byte => step state byte
+    | _, _ => none
+
+noncomputable def silentSkip (cm : CallerMemory) (ptr : PtrVal) (len : Nat)
+    (delimiter : Nat → Prop) (ret : Val) : Prop :=
+  isFirstSkipLen cm ptr len delimiter ret ∧
+  match ret with
+  | .scalar result =>
+    (∀ probe, firstMatchProbe cm ptr len delimiter result.bits.toNat probe) ∧
+    (∀ count, firstMatchProbe cm ptr len delimiter count result.bits.toNat →
+      count = result.bits.toNat) ∧
+    ∀ (State : Type) (step : State → Nat → Option State) (bulk : Nat → State),
+      (∀ index, index < result.bits.toNat → ∀ byte, sliceByteNat? cm ptr index = some byte →
+        ¬ delimiter byte → step (bulk index) byte = some (bulk (index + 1))) →
+      stepPrefix cm ptr step (bulk 0) result.bits.toNat = some (bulk result.bits.toNat)
+  | _ => False
+
 /-- Helper: body `defId` terminates normally on every valid Profile v2 query, preserves
 caller memory identically, and satisfies `post q ret`. -/
 noncomputable def bodyTotalPostV2 (p : Program) (defId : DefId)
@@ -139,7 +167,7 @@ noncomputable def specSkipTo1 (p : Program) (defId : DefId) : Prop :=
     | [nVal, sVal] =>
       match argUintNat? .i8 nVal, argSlice? sVal with
       | some n, some (ptr, len) =>
-        isFirstSkipLen q.callerMem ptr len (fun b => b = n) ret
+        silentSkip q.callerMem ptr len (fun b => b = n) ret
       | _, _ => False
     | _ => False
 
@@ -150,7 +178,7 @@ noncomputable def specSkipTo2 (p : Program) (defId : DefId) : Prop :=
     | [n1Val, n2Val, sVal] =>
       match argUintNat? .i8 n1Val, argUintNat? .i8 n2Val, argSlice? sVal with
       | some n1, some n2, some (ptr, len) =>
-        isFirstSkipLen q.callerMem ptr len (fun b => b = n1 ∨ b = n2) ret
+        silentSkip q.callerMem ptr len (fun b => b = n1 ∨ b = n2) ret
       | _, _, _ => False
     | _ => False
 
@@ -161,7 +189,7 @@ noncomputable def specSkipTo3 (p : Program) (defId : DefId) : Prop :=
     | [n1Val, n2Val, n3Val, sVal] =>
       match argUintNat? .i8 n1Val, argUintNat? .i8 n2Val, argUintNat? .i8 n3Val, argSlice? sVal with
       | some n1, some n2, some n3, some (ptr, len) =>
-        isFirstSkipLen q.callerMem ptr len (fun b => b = n1 ∨ b = n2 ∨ b = n3) ret
+        silentSkip q.callerMem ptr len (fun b => b = n1 ∨ b = n2 ∨ b = n3) ret
       | _, _, _, _ => False
     | _ => False
 

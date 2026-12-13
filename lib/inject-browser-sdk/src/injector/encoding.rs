@@ -12,11 +12,7 @@
 
 use alloc::vec::Vec;
 
-use super::byte_search::{memchr, memchr2, memchr3};
-
-use super::fsm::{
-    comment_closes_on, step_comment, step_tag_position, tag_closes_on, CommentState, TagPosition,
-};
+use super::runs::Run;
 
 pub(super) fn compare_case_insensitive(a: &[u8], b_lower_case: &[u8]) -> bool {
     if a.len() != b_lower_case.len() {
@@ -145,6 +141,7 @@ fn is_known_encoding_label(value: &[u8]) -> bool {
 
 /// What a `<meta>` tag is to the placement of the snippet.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub(super) enum MetaKind {
     /// It declares the character encoding of the document, see [`has_encoding_attributes`].
     Encoding,
@@ -328,8 +325,12 @@ fn has_charset_parameter(content: &[u8]) -> bool {
 fn contains_ignore_case(tag: &[u8], needle_lower_case: &[u8]) -> bool {
     let first = needle_lower_case[0];
     let mut offset = 0;
-    while let Some(index) = memchr2(first, first.to_ascii_uppercase(), &tag[offset..]) {
-        offset += index;
+    let run = Run::Either(first, first.to_ascii_uppercase());
+    while offset < tag.len() {
+        offset += run.prefix(&tag[offset..]);
+        if offset == tag.len() {
+            return false;
+        }
         if tag[offset..].len() >= needle_lower_case.len()
             && tag[offset..offset + needle_lower_case.len()].eq_ignore_ascii_case(needle_lower_case)
         {
@@ -469,167 +470,4 @@ fn skip_whitespace(input: &[u8], mut index: usize) -> usize {
         index += 1;
     }
     return index;
-}
-
-/// Returns whether `content` holds a character encoding declaration according to the browser's
-/// raw-byte encoding prescan.
-///
-/// The prescan ignores raw-text, template, and CDATA nesting (so a `<meta charset>` inside a
-/// `<script>`, `<title>`, `<noscript>`, `<template>`, or `<![CDATA[` still counts within the first
-/// 1 KiB), while still skipping HTML comments (`<!-- ... -->`), bogus comments (`<!...>`, `<?...>`,
-/// `</?...>`), and quoted attribute values via [`super::fsm`].
-///
-/// A `<meta>` tag cut short by the end of `content` counts if the visible prefix already satisfies
-/// [`has_encoding_attributes`]: the snippet is never placed before a declaration that more data
-/// might complete.
-pub(super) fn contains_encoding_declaration(content: &[u8]) -> bool {
-    if !holds_meta_tag(content) {
-        return false;
-    }
-    let mut i = 0;
-
-    while i < content.len() {
-        let Some(lt) = memchr(b'<', &content[i..]) else {
-            return false;
-        };
-        i += lt;
-
-        if content[i..].starts_with(b"<!--") {
-            match skip_prescan_comment(content, i) {
-                Some(end) => i = end,
-                None => return false,
-            }
-            continue;
-        }
-
-        // The prescan knows no CDATA section and reads what it holds as markup.
-        if content[i..].starts_with(b"<![CDATA[") {
-            i += b"<![CDATA[".len();
-            continue;
-        }
-
-        let tag_start = i;
-        let rest = &content[tag_start + 1..];
-        let Some(&first) = rest.first() else {
-            return false;
-        };
-
-        // Doctype or bogus comment (`<!...>`, `<?...>`, `</` not followed by ASCII alpha):
-        // ends at the very next `>`.
-        let is_bogus = matches!(first, b'!' | b'?')
-            || (first == b'/' && !rest.get(1).is_some_and(u8::is_ascii_alphabetic));
-        if is_bogus {
-            match memchr(b'>', rest) {
-                Some(close) => i = tag_start + 1 + close + 1,
-                None => return false,
-            }
-            continue;
-        }
-
-        let closing = first == b'/';
-        if !closing && !first.is_ascii_alphabetic() {
-            // Stray `<` in text.
-            i += 1;
-            continue;
-        }
-
-        let Some(tag_close) = find_prescan_tag_close(rest) else {
-            return !closing
-                && is_meta_tag_name(rest)
-                && has_encoding_attributes(&content[tag_start..]);
-        };
-        let tag_end = tag_start + 1 + tag_close + 1;
-        if !closing
-            && is_meta_tag_name(rest)
-            && has_encoding_attributes(&content[tag_start..tag_end])
-        {
-            return true;
-        }
-        i = tag_end;
-    }
-
-    return false;
-}
-
-/// Whether `rest`, the bytes right after `<`, starts with `meta` followed by a tag-name delimiter.
-fn is_meta_tag_name(rest: &[u8]) -> bool {
-    return rest.len() > 4
-        && compare_case_insensitive(&rest[..4], b"meta")
-        && matches!(
-            rest[4],
-            b'>' | b'/' | b'\t' | b'\n' | b'\x0C' | b'\r' | b' '
-        );
-}
-
-/// Skips an HTML comment starting at `start` (`<!--`) using [`step_comment`] and
-/// [`comment_closes_on`], returning the index just past its closing `>`.
-fn skip_prescan_comment(input: &[u8], start: usize) -> Option<usize> {
-    let mut state = CommentState::OpenDash2;
-    let mut i = start + b"<!--".len();
-    while i < input.len() {
-        let skipped = memchr3(b'-', b'!', b'>', &input[i..]).unwrap_or(input.len() - i);
-        if skipped != 0 {
-            state = CommentState::Text;
-            i += skipped;
-            if i >= input.len() {
-                return None;
-            }
-        }
-        let byte = input[i];
-        if comment_closes_on(state, byte) {
-            return Some(i + 1);
-        }
-        state = step_comment(state, byte);
-        i += 1;
-    }
-    return None;
-}
-
-/// Finds the `>` closing the tag whose bytes after `<` are `rest`, using [`tag_closes_on`] and
-/// [`step_tag_position`].
-fn find_prescan_tag_close(rest: &[u8]) -> Option<usize> {
-    let mut position = TagPosition::TagName;
-    let mut index = usize::from(rest.first() == Some(&b'/'));
-    while index < rest.len() {
-        if let Some(quote) = match position {
-            TagPosition::QuotedDouble => Some(b'"'),
-            TagPosition::QuotedSingle => Some(b'\''),
-            _ => None,
-        } {
-            index += memchr(quote, &rest[index..])?;
-            position = TagPosition::BeforeAttributeName;
-            index += 1;
-            continue;
-        }
-        let byte = rest[index];
-        if tag_closes_on(position, byte) {
-            return Some(index);
-        }
-        position = step_tag_position(position, byte);
-        index += 1;
-    }
-    return None;
-}
-
-/// Whether `content` holds `<meta`, in any case, anywhere: cheap branchless necessary condition for
-/// [`contains_encoding_declaration`].
-fn holds_meta_tag(content: &[u8]) -> bool {
-    let Some(positions) = content.len().checked_sub(b"<meta".len() - 1) else {
-        return false;
-    };
-    let view = |shift: usize| return &content[shift..shift + positions];
-    return view(0)
-        .iter()
-        .zip(view(1))
-        .zip(view(2))
-        .zip(view(3))
-        .zip(view(4))
-        .fold(false, |found, ((((&lt, &m), &e), &t), &a)| {
-            return found
-                | ((lt == b'<')
-                    & (m | 0x20 == b'm')
-                    & (e | 0x20 == b'e')
-                    & (t | 0x20 == b't')
-                    & (a | 0x20 == b'a'));
-        });
 }

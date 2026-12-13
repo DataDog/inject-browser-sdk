@@ -215,6 +215,14 @@ WHITESPACE = b"\t\n\x0c\r "
 
 # A numeric character reference, which the tokenizer reads up to its first non-digit.
 REFERENCE = re.compile(rb"&#(?:[xX]([0-9a-fA-F]+)|([0-9]+))")
+TEMPLATE_START_TAG = re.compile(rb"<template(?=[\t\n\x0c\r />])", re.IGNORECASE)
+BR_END_TAG = re.compile(rb"</br(?=[\t\n\x0c\r />])", re.IGNORECASE)
+
+
+def holds_template_br_end_tag(document):
+    """Whether `document` holds a `<template>` start tag followed by a `</br>` end tag."""
+    template = TEMPLATE_START_TAG.search(document)
+    return template is not None and BR_END_TAG.search(document, template.end()) is not None
 
 
 def holds_nul_or_replacement(document):
@@ -420,6 +428,11 @@ def check_record(record, sniffed, utf8, output_utf8, output_sniffed):
         # html5ever and the injector take them for content, closing the head or making a frameset
         # ignored: Chrome's tree, and its properties, differ then.
         known = "U+0000 or U+FFFD"
+    if known is None and not failures and divergences and holds_template_br_end_tag(document):
+        # In the `in template` insertion mode, the spec and html5ever ignore `</br>` as an
+        # unrecognized end tag, while Chrome turns it into a `<br>` element (switching the template
+        # mode to `in body`). Chrome's own P1-P5 checks still have to pass.
+        known = "</br> in <template>"
     if known is not None:
         failures = [failure for failure in failures if failure.startswith(("html5ever", "encoding"))]
     return failures, divergences, known

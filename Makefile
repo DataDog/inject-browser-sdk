@@ -44,6 +44,22 @@ lint-rust:
 	cargo fmt --all -- --check
 	cargo clippy --all-targets --all-features
 
+.PHONY: verify-parser verify-parser-anneal verify-parser-kani
+verify-parser: verify-parser-anneal verify-parser-kani
+
+verify-parser-anneal:
+	cargo anneal verify --request lib/inject-browser-sdk/proof/request.json
+	cargo anneal verify --request lib/inject-browser-sdk/proof_byte_search/request.json
+
+verify-parser-kani:
+	cargo kani -p inject-browser-sdk --lib --output-format terse -j 2 --harness proofs::event_ \
+		--harness proofs::token_ -Z stubbing
+	cargo kani -p inject-browser-sdk --lib --output-format terse -j 2 --harness proofs::search_ -Z stubbing
+	cargo kani -p inject-browser-sdk --lib --output-format terse -j 2 --harness proofs::unbounded_ \
+		-Z loop-contracts -Z stubbing -Z unstable-options --cbmc-args --object-bits 10
+	cargo kani -p inject-browser-sdk --lib --output-format terse -j 2 --harness proofs::head_ \
+		--harness proofs::prescan_ -Z unstable-options --cbmc-args --paths lifo
+
 .PHONY: format-rust
 format-rust:
 	cargo fmt --all

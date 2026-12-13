@@ -8,15 +8,13 @@
 //! head parser.
 //!
 //! This module is both compiled directly into `inject-browser-sdk` and formally verified in Lean 4
-//! via Google Anneal (`lib/inject-browser-sdk/proof/`). Every injection decision made by the
-//! streaming parser passes through the gates defined here, ensuring the parser never injects inside
-//! comments, attribute values, raw text, templates, plaintext, foreign content, framesets, AMP
-//! documents, without HTML evidence, more than once, or before an unguarded character encoding
-//! declaration in the prescan window.
+//! via Google Anneal (`lib/inject-browser-sdk/proof/`). The proofs cover the transitions and
+//! decisions for the inputs supplied by the tokenizer, not the construction of those inputs.
 
 /// Injection strategy selector.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum Strategy {
     /// Inject right before `</head>` (or where the browser closes the head implicitly).
     HeadCloseTag = 0,
@@ -28,6 +26,7 @@ pub enum Strategy {
 /// (<https://html.spec.whatwg.org/multipage/parsing.html#tag-name-state>).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum TagPosition {
     TagName = 0,
     BeforeAttributeName = 1,
@@ -57,6 +56,7 @@ impl TagPosition {
 /// Whether `byte` closes a tag currently at `position`.
 ///
 /// A `>` inside a quoted attribute value (`"..."` or `'...'`) never closes the tag.
+#[inline(always)]
 pub fn tag_closes_on(position: TagPosition, byte: u8) -> bool {
     if byte != b'>' {
         return false;
@@ -69,6 +69,7 @@ pub fn tag_closes_on(position: TagPosition, byte: u8) -> bool {
 
 /// Advances a tag's tokenizer position on a non-closing `byte` (caller checks [`tag_closes_on`]
 /// first).
+#[inline(always)]
 pub fn step_tag_position(position: TagPosition, byte: u8) -> TagPosition {
     let whitespace =
         byte == b'\t' || byte == b'\n' || byte == b'\x0C' || byte == b'\r' || byte == b' ';
@@ -164,6 +165,7 @@ pub fn step_tag_position(position: TagPosition, byte: u8) -> TagPosition {
 /// while `<!--!>` and `<!---!>` do not (a `--!>` terminator requires two content dashes).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum CommentState {
     /// Immediately after `<!--` (2 opener dashes, 0 content dashes).
     OpenDash2 = 0,
@@ -188,6 +190,7 @@ impl CommentState {
 }
 
 /// Whether `byte` closes a comment currently in `state`.
+#[inline(always)]
 pub fn comment_closes_on(state: CommentState, byte: u8) -> bool {
     if byte != b'>' {
         return false;
@@ -202,6 +205,7 @@ pub fn comment_closes_on(state: CommentState, byte: u8) -> bool {
 }
 
 /// Advances a comment's state on a non-closing `byte` (caller checks [`comment_closes_on`] first).
+#[inline(always)]
 pub fn step_comment(state: CommentState, byte: u8) -> CommentState {
     return match state {
         CommentState::OpenDash2 => {
@@ -273,6 +277,7 @@ pub enum Context {
 /// High-level document phase of the head scanner.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum Phase {
     /// Before or inside `<head>`, actively searching for an injection point.
     SearchingHead = 0,
@@ -289,6 +294,7 @@ pub enum Phase {
 /// Classification of an HTML tag name for head-placement decisions.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum TagClass {
     Html = 0,
     Head = 1,
@@ -335,6 +341,7 @@ impl InjectionAction {
 }
 
 /// Saturating update of `<template>` nesting depth, guaranteed never to overflow or underflow.
+#[inline]
 pub fn next_template_depth(depth: u32, is_opening: bool) -> u32 {
     if is_opening {
         if depth < u32::MAX {
@@ -733,6 +740,7 @@ pub fn step_cdata_prefix(matched: u8, byte: u8) -> u8 {
 /// Escaping depth inside a `<script>` raw-text element (or `Data` for any other raw-text element).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum ScriptState {
     Data = 0,
     Escaped = 1,
@@ -841,6 +849,7 @@ impl HeadWalkAction {
 }
 
 /// Policy gate for a start tag during the `HeadOpenTag` head walk (`find_injection_point`).
+#[inline(always)]
 pub fn decide_head_walk_start_tag(
     tag: TagClass,
     is_title: bool,
@@ -874,6 +883,7 @@ pub fn decide_head_walk_start_tag(
 }
 
 /// Returns `true` if an end tag stops the `HeadOpenTag` head walk (`find_injection_point`).
+#[inline(always)]
 pub fn decide_head_walk_end_tag(tag: TagClass, start: u64, limit: u64, leading: bool) -> bool {
     if start >= limit && !leading {
         return true;

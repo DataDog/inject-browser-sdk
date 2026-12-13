@@ -19,7 +19,7 @@ open Trusted.MirAst Trusted.MirSemantics
 Specifies total safety (`Specs.safety := fun _ _ => True` — zero UB, zero panics,
 zero overflow, zero divergence across all valid inputs to all 16 functions) plus
 concrete HTML tokenizer safety, injection-placement safety, charset-prescan
-safety, and `memchr` SIMD skip-equivalence guarantees.
+safety, and the one-byte transition laws needed to skip runs in quotes and comments.
 -/
 
 /-- Extract a fieldless enum variant index from a MIR value. -/

@@ -4,21 +4,8 @@
 //
 // Copyright 2025-Present Datadog, Inc.
 
-//! Byte search primitives: SIMD-accelerated `memchr` in production, and pure scalar equivalents
-//! under `#[cfg(anneal)]` so Google Anneal can formally verify slice scanning under MIR Profile v2
-//! without modeling external SIMD intrinsics.
-
-#![cfg_attr(anneal, no_std)]
-
-#[cfg(not(anneal))]
-pub use memchr::{memchr, memchr2, memchr3};
-
-#[cfg(anneal)]
-pub use self::{memchr2_scalar as memchr2, memchr3_scalar as memchr3, memchr_scalar as memchr};
-
 /// Pure scalar equivalent of `memchr::memchr`: returns the smallest index `i` with
 /// `haystack[i] == needle`, or `None` if absent.
-#[cfg(any(anneal, test))]
 pub fn memchr_scalar(needle: u8, haystack: &[u8]) -> Option<usize> {
     let mut i = 0;
     while i < haystack.len() {
@@ -32,7 +19,6 @@ pub fn memchr_scalar(needle: u8, haystack: &[u8]) -> Option<usize> {
 
 /// Pure scalar equivalent of `memchr::memchr2`: returns the smallest index `i` with
 /// `haystack[i] == needle1 || haystack[i] == needle2`, or `None` if absent.
-#[cfg(any(anneal, test))]
 pub fn memchr2_scalar(needle1: u8, needle2: u8, haystack: &[u8]) -> Option<usize> {
     let mut i = 0;
     while i < haystack.len() {
@@ -47,7 +33,6 @@ pub fn memchr2_scalar(needle1: u8, needle2: u8, haystack: &[u8]) -> Option<usize
 
 /// Pure scalar equivalent of `memchr::memchr3`: returns the smallest index `i` with
 /// `haystack[i]` equal to any of the three needles, or `None` if absent.
-#[cfg(any(anneal, test))]
 pub fn memchr3_scalar(needle1: u8, needle2: u8, needle3: u8, haystack: &[u8]) -> Option<usize> {
     let mut i = 0;
     while i < haystack.len() {
@@ -64,7 +49,7 @@ pub fn memchr3_scalar(needle1: u8, needle2: u8, needle3: u8, haystack: &[u8]) ->
 /// if absent).
 #[inline]
 pub fn skip_to(needle: u8, haystack: &[u8]) -> usize {
-    return match memchr(needle, haystack) {
+    return match memchr_scalar(needle, haystack) {
         Some(i) => i,
         None => haystack.len(),
     };
@@ -74,7 +59,7 @@ pub fn skip_to(needle: u8, haystack: &[u8]) -> usize {
 /// `haystack.len()` if neither is present).
 #[inline]
 pub fn skip_to2(needle1: u8, needle2: u8, haystack: &[u8]) -> usize {
-    return match memchr2(needle1, needle2, haystack) {
+    return match memchr2_scalar(needle1, needle2, haystack) {
         Some(i) => i,
         None => haystack.len(),
     };
@@ -84,7 +69,7 @@ pub fn skip_to2(needle1: u8, needle2: u8, haystack: &[u8]) -> usize {
 /// `needle3` (or `haystack.len()` if none is present).
 #[inline]
 pub fn skip_to3(needle1: u8, needle2: u8, needle3: u8, haystack: &[u8]) -> usize {
-    return match memchr3(needle1, needle2, needle3, haystack) {
+    return match memchr3_scalar(needle1, needle2, needle3, haystack) {
         Some(i) => i,
         None => haystack.len(),
     };

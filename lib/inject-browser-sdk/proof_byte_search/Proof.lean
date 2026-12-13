@@ -2971,6 +2971,45 @@ private theorem body2_total : Spec.specMemchr3 Captured.program 2 := by
     bv128_toNat_lt (u8_lt_2_128 hn3)]
   exact hPost
 
+private theorem probe_unique {cm : CallerMemory} {ptr : PtrVal} {len : Nat}
+    {delimiter : Nat → Prop} {count expected : Nat}
+    (candidate : Spec.firstMatchProbe cm ptr len delimiter count expected)
+    (reference : Spec.firstMatchProbe cm ptr len delimiter expected count) : count = expected := by
+  have notEarlier : ∀ {left right},
+      Spec.firstMatchProbe cm ptr len delimiter left right →
+      Spec.firstMatchProbe cm ptr len delimiter right left → right ≤ left := by
+    intro left right earlier later
+    cases Nat.lt_or_ge left right with
+    | inr bound => exact bound
+    | inl before =>
+      rcases earlier.2.1 (Nat.lt_of_lt_of_le before later.1) with ⟨byte, read, hit⟩
+      rcases later.2.2 before with ⟨other, same, miss⟩
+      rw [read] at same
+      cases same
+      exact False.elim (miss hit)
+  exact Nat.le_antisymm (notEarlier reference candidate) (notEarlier candidate reference)
+
+private theorem silentSkip_of_first {cm : CallerMemory} {ptr : PtrVal} {len : Nat}
+    {delimiter : Nat → Prop} {result : ScalarVal}
+    (first : Spec.isFirstSkipLen cm ptr len delimiter (.scalar result)) :
+    Spec.silentSkip cm ptr len delimiter (.scalar result) := by
+  have probes : ∀ probe, Spec.firstMatchProbe cm ptr len delimiter result.bits.toNat probe :=
+    fun probe => ⟨first.2.2.1, first.2.2.2.2, first.2.2.2.1 probe⟩
+  refine ⟨first, probes, fun count candidate => probe_unique candidate (probes count), ?_⟩
+  intro State step bulk advance
+  have sameState : ∀ count, count ≤ result.bits.toNat →
+      Spec.stepPrefix cm ptr step (bulk 0) count = some (bulk count) := by
+    intro count
+    induction count with
+    | zero => intro _; rfl
+    | succ index previous =>
+      intro bound
+      have before : index < result.bits.toNat := bound
+      rcases first.2.2.2.1 index before with ⟨byte, read, inert⟩
+      rw [Spec.stepPrefix, previous (Nat.le_of_lt before), read]
+      exact advance index before byte read inert
+  exact sameState result.bits.toNat (Nat.le_refl _)
+
 private theorem body3_total : Spec.specSkipTo1 Captured.program 3 := by
   intro q hValid
   let ctx : BodyCtx := ⟨Captured.program, 3, Captured.body_3⟩
@@ -2993,7 +3032,7 @@ private theorem body3_total : Spec.specSkipTo1 Captured.program 3 := by
   refine ⟨rfl, ?_⟩
   dsimp only [Spec.argUintNat?, Spec.argSlice?]
   rw [bv128_toNat_lt (u8_lt_2_128 hn)]
-  exact hPost
+  exact silentSkip_of_first hPost
 
 private theorem body4_total : Spec.specSkipTo2 Captured.program 4 := by
   intro q hValid
@@ -3019,7 +3058,7 @@ private theorem body4_total : Spec.specSkipTo2 Captured.program 4 := by
   refine ⟨rfl, ?_⟩
   dsimp only [Spec.argUintNat?, Spec.argSlice?]
   rw [bv128_toNat_lt (u8_lt_2_128 hn1), bv128_toNat_lt (u8_lt_2_128 hn2)]
-  exact hPost
+  exact silentSkip_of_first hPost
 
 private theorem body5_total : Spec.specSkipTo3 Captured.program 5 := by
   intro q hValid
@@ -3047,7 +3086,7 @@ private theorem body5_total : Spec.specSkipTo3 Captured.program 5 := by
   dsimp only [Spec.argUintNat?, Spec.argSlice?]
   rw [bv128_toNat_lt (u8_lt_2_128 hn1), bv128_toNat_lt (u8_lt_2_128 hn2),
     bv128_toNat_lt (u8_lt_2_128 hn3)]
-  exact hPost
+  exact silentSkip_of_first hPost
 
 private theorem verify_impl : Expected.claim := by
   refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, ?_, ?_⟩

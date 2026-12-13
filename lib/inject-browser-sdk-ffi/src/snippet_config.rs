@@ -11,7 +11,6 @@ use alloc::boxed::Box;
 use core::ffi::{c_char, CStr};
 
 use inject_browser_sdk::ConfigurationOverlay;
-use serde_json::Value;
 
 use crate::snippet::Snippet;
 use crate::stable_config::{build_snippet, StableConfig};
@@ -47,22 +46,38 @@ pub unsafe extern "C" fn snippet_config_cleanup(config: *mut SnippetConfig) {
     }
 }
 
-unsafe fn str_arg<'a>(ptr: *const c_char) -> Option<&'a str> {
-    if ptr.is_null() {
-        return None;
-    }
-    return CStr::from_ptr(ptr).to_str().ok();
-}
-
-unsafe fn apply(
+// Keep borrowed C strings scoped to the setter call.
+unsafe fn apply<T>(
     config: *mut SnippetConfig,
     name: *const c_char,
-    set: impl FnOnce(&mut ConfigurationOverlay, &str) -> bool,
+    value: T,
+    set: impl FnOnce(&mut ConfigurationOverlay, &str, T) -> bool,
 ) -> bool {
-    let (Some(config), Some(name)) = (config.as_mut(), str_arg(name)) else {
+    let Some(config) = config.as_mut() else {
         return false;
     };
-    return set(&mut config.0, name);
+    if name.is_null() {
+        return false;
+    }
+    let Ok(name) = CStr::from_ptr(name).to_str() else {
+        return false;
+    };
+    return set(&mut config.0, name, value);
+}
+
+unsafe fn apply_string(
+    config: *mut SnippetConfig,
+    name: *const c_char,
+    value: *const c_char,
+    set: fn(&mut ConfigurationOverlay, &str, &str) -> bool,
+) -> bool {
+    if value.is_null() {
+        return false;
+    }
+    let Ok(value) = CStr::from_ptr(value).to_str() else {
+        return false;
+    };
+    return apply(config, name, value, set);
 }
 
 /// Set a string option without interpreting its contents.
@@ -77,12 +92,7 @@ pub unsafe extern "C" fn snippet_config_set_string(
     name: *const c_char,
     value: *const c_char,
 ) -> bool {
-    let Some(value) = str_arg(value) else {
-        return false;
-    };
-    return apply(config, name, |c, n| {
-        return c.set(n, Value::from(value)).is_ok();
-    });
+    return apply_string(config, name, value, ConfigurationOverlay::set_string);
 }
 
 /// Set a boolean option.
@@ -96,9 +106,7 @@ pub unsafe extern "C" fn snippet_config_set_bool(
     name: *const c_char,
     value: bool,
 ) -> bool {
-    return apply(config, name, |c, n| {
-        return c.set(n, Value::from(value)).is_ok();
-    });
+    return apply(config, name, value, ConfigurationOverlay::set_bool);
 }
 
 /// Set a finite number. `majorVersion` requires a whole number in the u32 range.
@@ -112,18 +120,7 @@ pub unsafe extern "C" fn snippet_config_set_number(
     name: *const c_char,
     value: f64,
 ) -> bool {
-    if !value.is_finite() {
-        return false;
-    }
-    // JSON distinguishes integers from floats. Preserve integer values when
-    // the conversion is exact so they also deserialize as a major version.
-    let integer = value as u32;
-    let value = if f64::from(integer) == value {
-        Value::from(integer)
-    } else {
-        Value::from(value)
-    };
-    return apply(config, name, |c, n| return c.set(n, value).is_ok());
+    return apply(config, name, value, ConfigurationOverlay::set_number);
 }
 
 /// Append a string to a list setting such as `allowedTracingUrls`, creating
@@ -138,12 +135,7 @@ pub unsafe extern "C" fn snippet_config_append_string(
     name: *const c_char,
     value: *const c_char,
 ) -> bool {
-    let Some(value) = str_arg(value) else {
-        return false;
-    };
-    return apply(config, name, |c, n| {
-        return c.append(n, Value::from(value)).is_ok();
-    });
+    return apply_string(config, name, value, ConfigurationOverlay::append_string);
 }
 
 /// Parse text according to the option name. Booleans accept true and false
@@ -159,14 +151,13 @@ pub unsafe extern "C" fn snippet_config_set_text(
     name: *const c_char,
     text: *const c_char,
 ) -> bool {
-    let Some(text) = str_arg(text) else {
-        return false;
-    };
-    return apply(config, name, |c, n| return c.set_text(n, text).is_ok());
+    return apply_string(config, name, text, ConfigurationOverlay::set_text);
 }
 
-/// Build a snippet from `settings` layered over `stable`, or from `settings`
-/// alone when `stable` is NULL. A NULL `settings` builds from `stable` alone.
+/// Build a snippet from `settings` and optional stable configuration `defaults`.
+/// Pass NULL for `defaults` to use only the settings. Pass NULL for `settings`
+/// to use only the defaults. An empty settings handle requests validation
+/// even if no defaults exist.
 /// With both arguments NULL the result has error code 10 (no configuration).
 /// Neither argument is consumed. The returned [`Snippet`] is independent of
 /// both handles. Check `error_code` and `rum_enabled` before injecting, and
@@ -176,7 +167,7 @@ pub unsafe extern "C" fn snippet_config_set_text(
 /// SnippetConfig *options = snippet_config_create();
 /// if (snippet_config_set_string(options, "applicationId", "app") &&
 ///     snippet_config_set_string(options, "clientToken", "token")) {
-///     Snippet *snippet = stable_config_snippet_create_with_config(NULL, options);
+///     Snippet *snippet = snippet_config_build(options, NULL);
 ///     // Check and use the snippet here.
 ///     snippet_cleanup(snippet);
 /// }
@@ -185,15 +176,15 @@ pub unsafe extern "C" fn snippet_config_set_text(
 ///
 /// # Safety
 ///
-/// `stable` must be NULL or a live handle from [`crate::stable_config_read`];
 /// `settings` must be NULL or a live [`SnippetConfig`].
+/// `defaults` must be NULL or a live handle from [`crate::stable_config_read`].
 #[no_mangle]
-pub unsafe extern "C" fn stable_config_snippet_create_with_config(
-    stable: *const StableConfig,
+pub unsafe extern "C" fn snippet_config_build(
     settings: *const SnippetConfig,
+    defaults: *const StableConfig,
 ) -> *mut Snippet {
     let overlay = settings.as_ref().map(|settings| return settings.0.clone());
-    return build_snippet(stable, overlay);
+    return build_snippet(defaults, overlay);
 }
 
 #[cfg(test)]
@@ -260,13 +251,13 @@ mod tests {
                 ));
             }
 
-            let first = stable_config_snippet_create_with_config(null(), config);
+            let first = snippet_config_build(config, null());
             assert!(snippet_config_set_text(
                 config,
                 urls,
                 c" https://c , , https://d ".as_ptr()
             ));
-            let second = stable_config_snippet_create_with_config(null(), config);
+            let second = snippet_config_build(config, null());
             snippet_config_cleanup(config);
 
             let json = cr#"{"majorVersion":5,"rum":{"applicationId":"app","clientToken":"tok",
@@ -296,7 +287,7 @@ mod tests {
                 urls,
                 c"https://a".as_ptr()
             ));
-            let before = stable_config_snippet_create_with_config(null(), config);
+            let before = snippet_config_build(config, null());
 
             for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
                 assert!(!snippet_config_set_number(config, rate, value));
@@ -318,7 +309,7 @@ mod tests {
                 c"site".as_ptr(),
                 c"x".as_ptr()
             ));
-            let after = stable_config_snippet_create_with_config(null(), config);
+            let after = snippet_config_build(config, null());
             snippet_config_cleanup(config);
             assert_eq!(snippet_bytes(before), snippet_bytes(after));
         }
@@ -347,7 +338,7 @@ mod tests {
                 stable_config_read_with_paths(c"browser-sdk".as_ptr(), false, invalid, null());
             assert_eq!((*stable).error_code, 8);
             assert!(stable_config_get(stable, service).is_null());
-            let snippet = stable_config_snippet_create_with_config(stable, null());
+            let snippet = snippet_config_build(null(), stable);
             assert_eq!((*snippet).error_code, 8);
             snippet_cleanup(snippet);
             stable_config_cleanup(stable);
@@ -357,12 +348,12 @@ mod tests {
     #[test]
     fn absent_empty_and_disabled_settings_are_distinct() {
         unsafe {
-            let absent = stable_config_snippet_create_with_config(null(), null());
+            let absent = snippet_config_build(null(), null());
             assert_eq!((*absent).error_code, 10);
             snippet_cleanup(absent);
 
             let config = snippet_config_create();
-            let empty = stable_config_snippet_create_with_config(null(), config);
+            let empty = snippet_config_build(config, null());
             assert_eq!((*empty).error_code, 5);
             snippet_cleanup(empty);
 
@@ -371,7 +362,7 @@ mod tests {
                 c"enabled".as_ptr(),
                 c"false".as_ptr()
             ));
-            let disabled = stable_config_snippet_create_with_config(null(), config);
+            let disabled = snippet_config_build(config, null());
             snippet_config_cleanup(config);
             assert_eq!((*disabled).error_code, 0);
             assert_eq!((*disabled).rum_enabled, RUM_ENABLED_FALSE);
@@ -413,7 +404,7 @@ mod tests {
                 c"service".as_ptr(),
                 c"custom".as_ptr()
             ));
-            let snippet = stable_config_snippet_create_with_config(stable, config);
+            let snippet = snippet_config_build(config, stable);
             snippet_config_cleanup(config);
             assert_eq!(CStr::from_ptr(strategy), c"head_open_tag");
             stable_config_cleanup(stable);

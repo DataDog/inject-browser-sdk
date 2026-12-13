@@ -36,7 +36,7 @@
 //! 1. Gather the SDK configuration values provided by the customer (ex: passed as environment
 //!    variables, configuration file…)
 //!
-//! 2. Call [`snippet_create_from_json`] or [`stable_config_snippet_create_with_config`]
+//! 2. Call [`snippet_create_from_json`] or [`snippet_config_build`]
 //!    to create a [`Snippet`]. Skip injection when `rum_enabled` is [`RUM_ENABLED_FALSE`].
 //!
 //! 3. Ensure the snippet creation succeeded by checking the [`Snippet::error_code`]. If it is

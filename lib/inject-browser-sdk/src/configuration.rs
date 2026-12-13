@@ -9,7 +9,6 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap as Map;
 use alloc::format;
 use alloc::string::String;
-use serde::de::value::MapDeserializer;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -96,68 +95,98 @@ pub struct ConfigurationOverlay {
 }
 
 impl ConfigurationOverlay {
-    /// Set a single option. The two host options are top-level fields. All
-    /// other names use the same schema and pass-through rules as JSON `rum`.
-    /// A rejected value leaves the previous setting untouched.
-    pub fn set(&mut self, name: &str, value: Value) -> Result<(), Error> {
-        let invalid = || return Error::Json(format!("invalid value for '{name}'"));
-        match name {
-            "" | "rum" => return Err(invalid()),
-            "enabled" => self.enabled = Some(value.as_bool().ok_or_else(invalid)?),
-            "majorVersion" => {
-                let version = value.as_u64().and_then(|n| return u32::try_from(n).ok());
-                self.major_version = Some(version.ok_or_else(invalid)?);
-            }
-            "allowedTracingUrls" if !value.is_array() => return Err(invalid()),
-            _ => {
-                if value.is_null() {
-                    return Err(invalid());
-                }
-                // Deserialize one entry directly, without building a JSON document.
-                let entry = core::iter::once((name, value));
-                let map = MapDeserializer::<_, serde_json::Error>::new(entry);
-                let partial = RumConfiguration::deserialize(map).map_err(|_| return invalid())?;
-                self.rum.merge(partial);
-            }
+    fn field(&mut self, name: &str) -> Option<Field<'_>> {
+        if name == "enabled" {
+            return Some(Field::Boolean(&mut self.enabled));
         }
-        return Ok(());
+        let (_, _, field) = DD_FIELDS
+            .iter()
+            .find(|(_, option, _)| return *option == name)?;
+        return Some(field(self));
     }
 
-    /// Parse a setting from a configuration file. Unknown options remain
-    /// strings, even when the text happens to look like a number or boolean.
-    pub fn set_text(&mut self, name: &str, text: &str) -> Result<(), Error> {
-        let value = match name {
-            "enabled" | "trackUserInteractions" | "trackResources" | "trackLongTasks" => {
-                Value::from(parse_bool(text, name)?)
-            }
-            "majorVersion" => Value::from(parse_u32(text, name)?),
-            "sessionSampleRate" | "sessionReplaySampleRate" => Value::from(parse_f64(text, name)?),
-            "allowedTracingUrls" => {
-                let items: alloc::vec::Vec<_> = text
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|item| return !item.is_empty())
-                    .map(Value::from)
-                    .collect();
-                if items.is_empty() {
-                    return Err(Error::Json(format!("empty list for '{name}'")));
-                }
-                Value::Array(items)
-            }
-            _ => Value::from(text),
-        };
-        return self.set(name, value);
+    // Additional SDK options pass through to DD_RUM.init with their original type.
+    fn set_extra(&mut self, name: &str, value: Value) -> bool {
+        if matches!(name, "" | "rum" | "allowedTracingUrls") {
+            return false;
+        }
+        self.rum.other.insert(name.into(), value);
+        return true;
     }
 
-    /// Append a value to a list. Validate the name on first insertion, then
-    /// grow the existing array in place.
-    pub fn append(&mut self, name: &str, value: Value) -> Result<(), Error> {
+    /// Set a literal string. A type mismatch leaves the previous value intact.
+    pub fn set_string(&mut self, name: &str, value: &str) -> bool {
+        match self.field(name) {
+            Some(Field::Text(field)) => *field = Some(value.into()),
+            Some(_) => return false,
+            None => return self.set_extra(name, value.into()),
+        }
+        return true;
+    }
+
+    /// Set a boolean option, including the host switch `enabled`.
+    pub fn set_bool(&mut self, name: &str, value: bool) -> bool {
+        match self.field(name) {
+            Some(Field::Boolean(field)) => *field = Some(value),
+            Some(_) => return false,
+            None => return self.set_extra(name, value.into()),
+        }
+        return true;
+    }
+
+    /// Set a finite number. Version and sampling limits are checked at build time.
+    pub fn set_number(&mut self, name: &str, value: f64) -> bool {
+        if !value.is_finite() {
+            return false;
+        }
+        match self.field(name) {
+            Some(Field::Version(field)) if f64::from(value as u32) == value => {
+                *field = Some(value as u32);
+            }
+            Some(Field::Rate(field)) => *field = Some(value),
+            Some(_) => return false,
+            None => return self.set_extra(name, value.into()),
+        }
+        return true;
+    }
+
+    /// Parse a configuration-file value using the same types as stable defaults.
+    /// Unknown options remain strings. Invalid input leaves the overlay unchanged.
+    pub fn set_text(&mut self, name: &str, text: &str) -> bool {
+        if let Some(field) = self.field(name) {
+            return field.parse(name, text).is_ok();
+        }
+        if name != "allowedTracingUrls" {
+            return self.set_extra(name, text.into());
+        }
+        let items: alloc::vec::Vec<_> = text
+            .split(',')
+            .map(str::trim)
+            .filter(|item| return !item.is_empty())
+            .map(Value::from)
+            .collect();
+        if items.is_empty() {
+            return false;
+        }
+        self.rum.other.insert(name.into(), Value::Array(items));
+        return true;
+    }
+
+    /// Append to a string list, creating it on the first successful call.
+    pub fn append_string(&mut self, name: &str, value: &str) -> bool {
+        if matches!(name, "" | "rum") || self.field(name).is_some() {
+            return false;
+        }
         match self.rum.other.get_mut(name) {
-            Some(Value::Array(items)) => items.push(value),
-            Some(_) => return Err(Error::Json(format!("'{name}' is not a list"))),
-            None => return self.set(name, Value::Array(alloc::vec![value])),
+            Some(Value::Array(items)) => items.push(value.into()),
+            Some(_) => return false,
+            None => {
+                self.rum
+                    .other
+                    .insert(name.into(), Value::Array(alloc::vec![value.into()]));
+            }
         }
-        return Ok(());
+        return true;
     }
 }
 
@@ -300,74 +329,91 @@ pub fn parse_configuration_overlay(json: &[u8]) -> Result<ConfigurationOverlay, 
     return serde_json::from_slice(json).map_err(|e| return Error::Json(format!("{e}")));
 }
 
-// The same field may have several stable keys, listed in priority order.
-// Only parse a default when neither an explicit option nor a higher-priority
-// key has supplied its value.
-enum StableField<'a> {
+// Native options and stable defaults share one mapping to the typed fields.
+enum Field<'a> {
     Text(&'a mut Option<String>),
     Boolean(&'a mut Option<bool>),
     Rate(&'a mut Option<f64>),
     Version(&'a mut Option<u32>),
 }
 
-impl StableField<'_> {
-    fn set_default(self, key: &str, raw: &str) -> Result<(), Error> {
+impl Field<'_> {
+    fn is_set(&self) -> bool {
+        return match self {
+            Self::Text(field) => field.is_some(),
+            Self::Boolean(field) => field.is_some(),
+            Self::Rate(field) => field.is_some(),
+            Self::Version(field) => field.is_some(),
+        };
+    }
+
+    fn parse(self, key: &str, raw: &str) -> Result<(), Error> {
         match self {
-            Self::Text(field) => {
-                field.get_or_insert_with(|| return raw.into());
-            }
-            Self::Boolean(field) if field.is_none() => *field = Some(parse_bool(raw, key)?),
-            Self::Rate(field) if field.is_none() => *field = Some(parse_f64(raw, key)?),
-            Self::Version(field) if field.is_none() => *field = Some(parse_u32(raw, key)?),
-            _ => {}
+            Self::Text(field) => *field = Some(raw.into()),
+            Self::Boolean(field) => *field = Some(parse_bool(raw, key)?),
+            Self::Rate(field) => *field = Some(parse_f64(raw, key)?),
+            Self::Version(field) => *field = Some(parse_u32(raw, key)?),
         }
         return Ok(());
     }
 }
 
-type FieldAccessor = fn(&mut ConfigurationOverlay) -> StableField<'_>;
+type FieldAccessor = fn(&mut ConfigurationOverlay) -> Field<'_>;
 
-const DD_FIELDS: &[(&str, FieldAccessor)] = {
-    use StableField::*;
+// Stable key, SDK option name, and destination. Earlier keys have priority.
+const DD_FIELDS: &[(&str, &str, FieldAccessor)] = {
+    use Field::*;
     &[
-        ("DD_RUM_APPLICATION_ID", |c| {
+        ("DD_RUM_APPLICATION_ID", "applicationId", |c| {
             return Text(&mut c.rum.application_id);
         }),
-        ("DD_RUM_CLIENT_TOKEN", |c| {
+        ("DD_RUM_CLIENT_TOKEN", "clientToken", |c| {
             return Text(&mut c.rum.client_token);
         }),
-        ("DD_RUM_SITE", |c| return Text(&mut c.rum.site)),
-        ("DD_RUM_SERVICE", |c| return Text(&mut c.rum.service)),
-        ("DD_RUM_ENVIRONMENT", |c| return Text(&mut c.rum.env)),
-        ("DD_RUM_VERSION", |c| return Text(&mut c.rum.version)),
-        ("DD_RUM_TRACK_USER_INTERACTION", |c| {
-            return Boolean(&mut c.rum.track_user_interactions);
+        ("DD_RUM_SITE", "site", |c| return Text(&mut c.rum.site)),
+        ("DD_RUM_SERVICE", "service", |c| {
+            return Text(&mut c.rum.service);
         }),
-        // Deprecated alias of DD_RUM_TRACK_USER_INTERACTION.
-        ("DD_RUM_TRACK_USER_INTERACTIONS", |c| {
-            return Boolean(&mut c.rum.track_user_interactions);
+        ("DD_RUM_ENVIRONMENT", "env", |c| return Text(&mut c.rum.env)),
+        ("DD_RUM_VERSION", "version", |c| {
+            return Text(&mut c.rum.version);
         }),
-        ("DD_RUM_TRACK_RESOURCES", |c| {
+        (
+            "DD_RUM_TRACK_USER_INTERACTION",
+            "trackUserInteractions",
+            |c| return Boolean(&mut c.rum.track_user_interactions),
+        ),
+        // Deprecated alias for DD_RUM_TRACK_USER_INTERACTION.
+        (
+            "DD_RUM_TRACK_USER_INTERACTIONS",
+            "trackUserInteractions",
+            |c| return Boolean(&mut c.rum.track_user_interactions),
+        ),
+        ("DD_RUM_TRACK_RESOURCES", "trackResources", |c| {
             return Boolean(&mut c.rum.track_resources);
         }),
-        ("DD_RUM_TRACK_LONG_TASKS", |c| {
+        ("DD_RUM_TRACK_LONG_TASKS", "trackLongTasks", |c| {
             return Boolean(&mut c.rum.track_long_tasks);
         }),
-        ("DD_RUM_DEFAULT_PRIVACY_LEVEL", |c| {
+        ("DD_RUM_DEFAULT_PRIVACY_LEVEL", "defaultPrivacyLevel", |c| {
             return Text(&mut c.rum.default_privacy_level);
         }),
-        ("DD_RUM_SESSION_SAMPLE_RATE", |c| {
+        ("DD_RUM_SESSION_SAMPLE_RATE", "sessionSampleRate", |c| {
             return Rate(&mut c.rum.session_sample_rate);
         }),
-        ("DD_RUM_SESSION_REPLAY_SAMPLE_RATE", |c| {
-            return Rate(&mut c.rum.session_replay_sample_rate);
-        }),
-        ("DD_RUM_MAJOR_VERSION", |c| {
+        (
+            "DD_RUM_SESSION_REPLAY_SAMPLE_RATE",
+            "sessionReplaySampleRate",
+            |c| return Rate(&mut c.rum.session_replay_sample_rate),
+        ),
+        ("DD_RUM_MAJOR_VERSION", "majorVersion", |c| {
             return Version(&mut c.major_version);
         }),
-        ("DD_RUM_REMOTE_CONFIGURATION_ID", |c| {
-            return Text(&mut c.rum.remote_configuration_id);
-        }),
+        (
+            "DD_RUM_REMOTE_CONFIGURATION_ID",
+            "remoteConfigurationId",
+            |c| return Text(&mut c.rum.remote_configuration_id),
+        ),
     ]
 };
 
@@ -379,7 +425,7 @@ pub(crate) fn is_rum_configuration_key(name: &str) -> bool {
     return name == "DD_RUM_ENABLED"
         || DD_FIELDS
             .iter()
-            .any(|(field_name, _)| return *field_name == name);
+            .any(|(field_name, _, _)| return *field_name == name);
 }
 
 impl Configuration {
@@ -396,9 +442,13 @@ impl Configuration {
         lookup: impl Fn(&str) -> Option<&'a str>,
         mut overlay: ConfigurationOverlay,
     ) -> Result<Self, Error> {
-        for &(name, field) in DD_FIELDS {
+        for &(name, _, field) in DD_FIELDS {
+            let field = field(&mut overlay);
+            if field.is_set() {
+                continue;
+            }
             if let Some(raw) = lookup(name) {
-                field(&mut overlay).set_default(name, raw)?;
+                field.parse(name, raw)?;
             }
         }
         return Ok(Self {
@@ -691,18 +741,18 @@ mod test {
     #[test]
     fn native_overlay_preserves_unknown_types_and_replaces_lists() {
         let mut overlay = ConfigurationOverlay::default();
-        overlay.append("futureList", Value::from("a")).unwrap();
-        overlay.append("futureList", Value::from("b")).unwrap();
+        assert!(overlay.append_string("futureList", "a"));
+        assert!(overlay.append_string("futureList", "b"));
         assert_eq!(
             overlay.rum.other["futureList"],
             serde_json::json!(["a", "b"])
         );
-        overlay.set("futureList", Value::from(false)).unwrap();
-        assert!(overlay.append("futureList", Value::from("c")).is_err());
+        assert!(overlay.set_bool("futureList", false));
+        assert!(!overlay.append_string("futureList", "c"));
         assert_eq!(overlay.rum.other["futureList"], false);
-        assert!(overlay.set("enabled", Value::Null).is_err());
-        assert!(overlay.set("rum", Value::from(true)).is_err());
-        assert!(overlay.set("", Value::from(true)).is_err());
+        assert!(!overlay.set_string("enabled", "true"));
+        assert!(!overlay.set_bool("rum", true));
+        assert!(!overlay.set_bool("", true));
     }
 
     #[test]

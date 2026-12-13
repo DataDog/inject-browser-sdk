@@ -5,9 +5,7 @@
 // Copyright 2024-Present Datadog, Inc.
 
 use super::*;
-use crate::snippet::{
-    snippet_cleanup, snippet_create_from_json, SnippetInternal, RUM_ENABLED_FALSE,
-};
+use crate::snippet::{snippet_cleanup, snippet_create_from_json, RUM_ENABLED_FALSE};
 use crate::{stable_config_cleanup, stable_config_get, stable_config_read_with_paths};
 use core::ptr::{null, null_mut};
 
@@ -20,6 +18,7 @@ unsafe fn snippet_bytes(snippet: *mut Snippet) -> Vec<u8> {
 
 unsafe fn credentials() -> *mut SnippetConfig {
     let config = snippet_config_create();
+    assert!(snippet_config_set_auto_stable_config(config, false));
     for (key, value) in [(c"applicationId", c"app"), (c"clientToken", c"tok")] {
         assert!(snippet_config_set_string(
             config,
@@ -162,11 +161,12 @@ fn null_and_invalid_utf8_arguments_are_rejected() {
 #[test]
 fn absent_empty_and_disabled_settings_are_distinct() {
     unsafe {
-        let absent = snippet_config_build(null(), null());
+        let absent = build_with_reader(None, null(), || return Ok(CoreStableConfig::empty()));
         assert_eq!((*absent).error_code, 10);
         snippet_cleanup(absent);
 
         let config = snippet_config_create();
+        assert!(snippet_config_set_auto_stable_config(config, false));
         let empty = snippet_config_build(config, null());
         assert_eq!((*empty).error_code, 5);
         snippet_cleanup(empty);
@@ -210,6 +210,55 @@ fn read_defaults(local: &str, fleet: Option<&str>) -> *mut StableConfig {
     return stable;
 }
 
+#[cfg(feature = "stable_config")]
+#[test]
+fn automatic_reads_are_lazy_and_local_to_each_handle() {
+    // Model a broken default file without relying on the machine's installed configuration.
+    let broken = || return Err(Error::StableConfig("malformed file".into()));
+    unsafe {
+        let cfg = snippet_config_create();
+        let other = snippet_config_create();
+        assert!(!snippet_config_set_auto_stable_config(null_mut(), false));
+        let build_code = |config: *const SnippetConfig| {
+            let result = build_with_reader(config.as_ref(), null(), broken);
+            let code = (*result).error_code;
+            snippet_cleanup(result);
+            return code;
+        };
+        assert_eq!(build_code(cfg), 6);
+        assert!(snippet_config_set_auto_stable_config(cfg, false));
+        assert_eq!(build_code(cfg), 5); // Only the missing credentials are reported.
+        assert_eq!(build_code(other), 6);
+        assert!(snippet_config_set_auto_stable_config(cfg, true));
+        assert_eq!(build_code(cfg), 6);
+        snippet_config_cleanup(cfg);
+        snippet_config_cleanup(other);
+    }
+}
+
+#[cfg(not(feature = "stable_config"))]
+#[test]
+fn no_parser_build_keeps_the_api_and_ignores_files() {
+    let stable = read_defaults(
+        "apm_configuration_default:\n  DD_RUM_ENABLED: false\n",
+        None,
+    );
+    unsafe {
+        assert_eq!((*stable).error_code, 0);
+        assert!((*stable).is_empty);
+        assert!(stable_config_get(stable, c"DD_RUM_ENABLED".as_ptr()).is_null());
+        let cfg = credentials();
+        assert!(!snippet_config_set_auto_stable_config(cfg, true));
+        let result = snippet_config_build(cfg, stable);
+        assert_eq!((*result).error_code, 0);
+        assert!((*result).length > 0);
+        snippet_cleanup(result);
+        snippet_config_cleanup(cfg);
+        stable_config_cleanup(stable);
+    }
+}
+
+#[cfg(feature = "stable_config")]
 #[test]
 fn fleet_host_option_wins_without_enabling_rum() {
     let stable = read_defaults(
@@ -229,6 +278,7 @@ fn fleet_host_option_wins_without_enabling_rum() {
     }
 }
 
+#[cfg(feature = "stable_config")]
 #[test]
 fn settings_overlay_stable_config_and_host_keys_are_readable() {
     let stable = read_defaults(
@@ -256,7 +306,8 @@ fn settings_overlay_stable_config_and_host_keys_are_readable() {
             rate,
             c"30invalid".as_ptr()
         ));
-        let snippet = snippet_config_build(config, stable);
+        assert!(snippet_config_set_auto_stable_config(config, false));
+        let snippet = build_with_reader(config.as_ref(), stable, || panic!("unexpected read"));
         snippet_config_cleanup(config);
         assert_eq!(CStr::from_ptr(strategy), c"head_open_tag");
         stable_config_cleanup(stable);

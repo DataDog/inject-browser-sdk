@@ -10,9 +10,11 @@
 use alloc::boxed::Box;
 use core::ffi::{c_char, CStr};
 
-use inject_browser_sdk::ConfigurationOverlay;
+use inject_browser_sdk::{
+    error::Error, read_stable_config, ConfigurationOverlay, StableConfig as CoreStableConfig,
+};
 
-use crate::snippet::Snippet;
+use crate::snippet::{Snippet, SnippetInternal};
 use crate::stable_config::{build_snippet, StableConfig};
 
 /// Settings for one snippet, built with the `snippet_config_*` functions.
@@ -26,12 +28,41 @@ use crate::stable_config::{build_snippet, StableConfig};
 /// pointer is NULL, a string is not UTF-8, or the value does not fit the
 /// type of a known name. The snippet builder validates required fields,
 /// supported versions, sites and sampling ranges.
-pub struct SnippetConfig(ConfigurationOverlay);
+pub struct SnippetConfig {
+    overlay: ConfigurationOverlay,
+    auto_stable_config: bool,
+}
 
 /// Create an empty [`SnippetConfig`]. Free it with [`snippet_config_cleanup`].
 #[no_mangle]
 pub extern "C" fn snippet_config_create() -> *mut SnippetConfig {
-    return Box::into_raw(Box::new(SnippetConfig(ConfigurationOverlay::default())));
+    return Box::into_raw(Box::new(SnippetConfig {
+        overlay: ConfigurationOverlay::default(),
+        auto_stable_config: cfg!(feature = "stable_config"),
+    }));
+}
+
+/// Control automatic stable configuration reads for this handle (on by default).
+/// Set this to false before building with NULL defaults to avoid file I/O.
+/// Explicitly supplied defaults still apply. Returns false for a NULL handle
+/// or an attempt to enable reads in a build without the `stable_config` feature.
+///
+/// # Safety
+///
+/// `config` must be NULL or a live [`SnippetConfig`] with exclusive access.
+#[no_mangle]
+pub unsafe extern "C" fn snippet_config_set_auto_stable_config(
+    config: *mut SnippetConfig,
+    enabled: bool,
+) -> bool {
+    let Some(config) = config.as_mut() else {
+        return false;
+    };
+    if enabled && !cfg!(feature = "stable_config") {
+        return false;
+    }
+    config.auto_stable_config = enabled;
+    return true;
 }
 
 /// Free a [`SnippetConfig`]. Snippets built from it remain valid.
@@ -62,7 +93,7 @@ unsafe fn apply<T>(
     let Ok(name) = CStr::from_ptr(name).to_str() else {
         return false;
     };
-    return set(&mut config.0, name, value);
+    return set(&mut config.overlay, name, value);
 }
 
 unsafe fn apply_string(
@@ -156,10 +187,13 @@ pub unsafe extern "C" fn snippet_config_set_text(
 }
 
 /// Build a snippet from `settings` and optional stable configuration `defaults`.
-/// Pass NULL for `defaults` to use only the settings. Pass NULL for `settings`
-/// to use only the defaults. An empty settings handle requests validation
-/// even if no defaults exist.
-/// With both arguments NULL the result has error code 10 (no configuration).
+/// With NULL `defaults`, each build reads the local and Fleet files for
+/// `browser-sdk` unless [`snippet_config_set_auto_stable_config`] disabled it
+/// or the library was built without the `stable_config` feature.
+/// Pass a cached handle to reuse a previous read with no additional I/O.
+/// NULL `settings` uses only defaults (error 10 if absent). An empty settings
+/// handle requests validation even if no defaults exist.
+///
 /// Neither argument is consumed. The returned [`Snippet`] is independent of
 /// both handles. Check `error_code` and `rum_enabled` before injecting, and
 /// always free the result with [`crate::snippet_cleanup`].
@@ -185,7 +219,24 @@ pub unsafe extern "C" fn snippet_config_build(
     settings: *const SnippetConfig,
     defaults: *const StableConfig,
 ) -> *mut Snippet {
-    let overlay = settings.as_ref().map(|settings| return settings.0.clone());
+    return build_with_reader(settings.as_ref(), defaults, || {
+        return read_stable_config("browser-sdk", false);
+    });
+}
+
+unsafe fn build_with_reader(
+    settings: Option<&SnippetConfig>,
+    defaults: *const StableConfig,
+    read: impl FnOnce() -> Result<CoreStableConfig, Error>,
+) -> *mut Snippet {
+    let overlay = settings.map(|settings| return settings.overlay.clone());
+    let auto_read = settings.map_or(cfg!(feature = "stable_config"), |s| {
+        return s.auto_stable_config;
+    });
+    if defaults.is_null() && auto_read {
+        let result = read().and_then(|config| return config.build_snippet(overlay));
+        return SnippetInternal::new_from_stable_config(result).into_public_ptr();
+    }
     return build_snippet(defaults, overlay);
 }
 

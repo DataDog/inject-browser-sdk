@@ -81,7 +81,7 @@ corrosion_import_crate(
   CRATES inject-browser-sdk-ffi
   CRATE_TYPES staticlib
   NO_DEFAULT_FEATURES
-  FEATURES support_gov_domain
+  FEATURES support_gov_domain stable_config
 )
 
 add_custom_target(inject_browser_sdk_ffi_no_std_check

@@ -18,16 +18,15 @@ use crate::stable_config::{build_snippet, StableConfig};
 
 /// Settings for one snippet, built with the `snippet_config_*` functions.
 ///
-/// Names follow the JSON overlay: `enabled` and `majorVersion` configure the
-/// snippet itself, and every other name is a Browser SDK init option such as
-/// `applicationId` or `sessionSampleRate`. Known options are typed; others pass
-/// through to `DD_RUM.init({...})` unchanged. A set value takes precedence over
-/// the stable-configuration value it overlaps. Setting a name again replaces
-/// its value.
+/// Set `enabled` and `majorVersion` directly. Use Browser SDK init option names
+/// such as `applicationId` or `sessionSampleRate` without a `rum` wrapper.
+/// Unknown options pass through to `DD_RUM.init`. Values are copied and replace
+/// earlier values of the same name, including stable configuration defaults.
 ///
 /// Each setter returns `false`, leaving the configuration unchanged, when a
 /// pointer is NULL, a string is not UTF-8, or the value does not fit the
-/// type of a known name. Callers skip that setting and keep the rest.
+/// type of a known name. The snippet builder validates required fields,
+/// supported versions, sites and sampling ranges.
 pub struct SnippetConfig(ConfigurationOverlay);
 
 /// Create an empty [`SnippetConfig`]. Free it with [`snippet_config_cleanup`].
@@ -66,12 +65,12 @@ unsafe fn apply(
     return set(&mut config.0, name);
 }
 
-/// Set a string setting.
+/// Set a string option without interpreting its contents.
 ///
 /// # Safety
 ///
-/// `config` must be NULL or a live [`SnippetConfig`]; `name` and `value` must
-/// be NULL or NUL-terminated C strings.
+/// `config` must be NULL or a live [`SnippetConfig`] with exclusive access.
+/// String arguments must be NULL or valid NUL-terminated C strings.
 #[no_mangle]
 pub unsafe extern "C" fn snippet_config_set_string(
     config: *mut SnippetConfig,
@@ -86,7 +85,7 @@ pub unsafe extern "C" fn snippet_config_set_string(
     });
 }
 
-/// Set a boolean setting.
+/// Set a boolean option.
 ///
 /// # Safety
 ///
@@ -102,8 +101,7 @@ pub unsafe extern "C" fn snippet_config_set_bool(
     });
 }
 
-/// Set a numeric setting. Whole numbers also fit integer settings such as
-/// `majorVersion`.
+/// Set a finite number. `majorVersion` requires a whole number in the u32 range.
 ///
 /// # Safety
 ///
@@ -114,9 +112,14 @@ pub unsafe extern "C" fn snippet_config_set_number(
     name: *const c_char,
     value: f64,
 ) -> bool {
-    let whole = value >= 0.0 && value <= f64::from(u32::MAX) && (value as u64) as f64 == value;
-    let value = if whole {
-        Value::from(value as u64)
+    if !value.is_finite() {
+        return false;
+    }
+    // JSON distinguishes integers from floats. Preserve integer values when
+    // the conversion is exact so they also deserialize as a major version.
+    let integer = value as u32;
+    let value = if f64::from(integer) == value {
+        Value::from(integer)
     } else {
         Value::from(value)
     };
@@ -143,9 +146,9 @@ pub unsafe extern "C" fn snippet_config_append_string(
     });
 }
 
-/// Set a setting from its text form, as configuration files hold it: the text
-/// is read as the type the name takes, and list options are split on commas.
-/// Unknown names keep the text as a string.
+/// Parse text according to the option name. Booleans accept true and false
+/// ignoring case. `allowedTracingUrls` splits on commas, trims whitespace
+/// and discards empty items. Unknown options keep the text as a string.
 ///
 /// # Safety
 ///
@@ -164,8 +167,21 @@ pub unsafe extern "C" fn snippet_config_set_text(
 
 /// Build a snippet from `settings` layered over `stable`, or from `settings`
 /// alone when `stable` is NULL. A NULL `settings` builds from `stable` alone.
-/// Neither argument is consumed. See [`crate::stable_config_snippet_create`]
-/// for the error codes and resolved values.
+/// With both arguments NULL the result has error code 10 (no configuration).
+/// Neither argument is consumed. The returned [`Snippet`] is independent of
+/// both handles. Check `error_code` and `rum_enabled` before injecting, and
+/// always free the result with [`crate::snippet_cleanup`].
+///
+/// ```c
+/// SnippetConfig *options = snippet_config_create();
+/// if (snippet_config_set_string(options, "applicationId", "app") &&
+///     snippet_config_set_string(options, "clientToken", "token")) {
+///     Snippet *snippet = stable_config_snippet_create_with_config(NULL, options);
+///     // Check and use the snippet here.
+///     snippet_cleanup(snippet);
+/// }
+/// snippet_config_cleanup(options);
+/// ```
 ///
 /// # Safety
 ///
@@ -183,185 +199,192 @@ pub unsafe extern "C" fn stable_config_snippet_create_with_config(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::snippet::{snippet_cleanup, RUM_ENABLED_FALSE};
-    use crate::test_utils::cstr_ptr;
-    use core::ptr::null;
+    use crate::snippet::{
+        snippet_cleanup, snippet_create_from_json, SnippetInternal, RUM_ENABLED_FALSE,
+    };
+    use crate::{stable_config_cleanup, stable_config_get, stable_config_read_with_paths};
+    use core::ptr::{null, null_mut};
 
-    unsafe fn snippet_text(snippet: *mut Snippet) -> alloc::string::String {
-        let internal = crate::snippet::SnippetInternal::borrow_public_ptr(snippet);
-        let text = match &internal.inner {
-            Ok(bytes) => alloc::string::String::from_utf8(bytes.clone()).unwrap(),
-            Err(message) => panic!("snippet error: {message:?}"),
-        };
+    unsafe fn snippet_bytes(snippet: *mut Snippet) -> Vec<u8> {
+        let internal = SnippetInternal::borrow_public_ptr(snippet);
+        let bytes = internal.inner.as_ref().unwrap().clone();
         snippet_cleanup(snippet);
-        return text;
+        return bytes;
     }
 
     unsafe fn credentials() -> *mut SnippetConfig {
         let config = snippet_config_create();
-        assert!(snippet_config_set_string(
-            config,
-            cstr_ptr(b"applicationId\0"),
-            cstr_ptr(b"app\0")
-        ));
-        assert!(snippet_config_set_string(
-            config,
-            cstr_ptr(b"clientToken\0"),
-            cstr_ptr(b"tok\0")
-        ));
+        for (key, value) in [(c"applicationId", c"app"), (c"clientToken", c"tok")] {
+            assert!(snippet_config_set_string(
+                config,
+                key.as_ptr(),
+                value.as_ptr()
+            ));
+        }
         return config;
     }
 
     #[test]
-    fn typed_setters_reach_the_snippet() {
+    fn native_and_json_options_generate_identical_snippets() {
         unsafe {
             let config = credentials();
             assert!(snippet_config_set_number(
                 config,
-                cstr_ptr(b"majorVersion\0"),
+                c"majorVersion".as_ptr(),
                 5.0
             ));
             assert!(snippet_config_set_number(
                 config,
-                cstr_ptr(b"sessionSampleRate\0"),
+                c"sessionSampleRate".as_ptr(),
                 12.5
             ));
             assert!(snippet_config_set_bool(
                 config,
-                cstr_ptr(b"trackResources\0"),
+                c"trackResources".as_ptr(),
                 true
             ));
-            assert!(snippet_config_append_string(
-                config,
-                cstr_ptr(b"allowedTracingUrls\0"),
-                cstr_ptr(b"https://a\0")
-            ));
-            assert!(snippet_config_append_string(
-                config,
-                cstr_ptr(b"allowedTracingUrls\0"),
-                cstr_ptr(b"https://b\0")
-            ));
-            assert!(snippet_config_set_string(
-                config,
-                cstr_ptr(b"futureOption\0"),
-                cstr_ptr(b"x\0")
-            ));
-
-            let text = snippet_text(stable_config_snippet_create_with_config(null(), config));
-            snippet_config_cleanup(config);
-            assert!(text.contains("/v5/datadog-rum.js"), "{text}");
-            assert!(text.contains(r#""sessionSampleRate":12.5"#), "{text}");
-            assert!(text.contains(r#""trackResources":true"#), "{text}");
-            assert!(
-                text.contains(r#""allowedTracingUrls":["https://a","https://b"]"#),
-                "{text}"
-            );
-            assert!(text.contains(r#""futureOption":"x""#), "{text}");
-        }
-    }
-
-    #[test]
-    fn text_setter_types_values_by_name() {
-        unsafe {
-            let config = credentials();
-            for (name, text) in [
-                (&b"majorVersion\0"[..], &b"5\0"[..]),
-                (b"sessionSampleRate\0", b"50\0"),
-                (b"trackLongTasks\0", b"TRUE\0"),
-                (b"allowedTracingUrls\0", b" https://a , ,https://b\0"),
-                (b"service\0", b"42\0"),
+            let urls = c"allowedTracingUrls".as_ptr();
+            for url in [c"https://a", c"https://b"] {
+                assert!(snippet_config_append_string(config, urls, url.as_ptr()));
+            }
+            for (name, value) in [
+                (c"trackLongTasks", c"TRUE"),
+                (c"service", c"42"),
+                (c"futureOption", c"false"),
+                (c"sessionReplaySampleRate", c"50"),
             ] {
                 assert!(snippet_config_set_text(
                     config,
-                    cstr_ptr(name),
-                    cstr_ptr(text)
+                    name.as_ptr(),
+                    value.as_ptr()
                 ));
             }
-            let text = snippet_text(stable_config_snippet_create_with_config(null(), config));
-            snippet_config_cleanup(config);
-            assert!(text.contains("/v5/datadog-rum.js"), "{text}");
-            assert!(text.contains(r#""sessionSampleRate":50"#), "{text}");
-            assert!(text.contains(r#""trackLongTasks":true"#), "{text}");
-            assert!(
-                text.contains(r#""allowedTracingUrls":["https://a","https://b"]"#),
-                "{text}"
-            );
-            assert!(text.contains(r#""service":"42""#), "{text}");
-        }
-    }
 
-    #[test]
-    fn mismatched_values_are_rejected_and_leave_the_rest() {
-        unsafe {
-            let config = credentials();
-            let rate = cstr_ptr(b"sessionSampleRate\0");
-            assert!(!snippet_config_set_text(config, rate, cstr_ptr(b"abc\0")));
-            assert!(!snippet_config_set_bool(config, rate, true));
-            assert!(!snippet_config_set_string(
-                config,
-                cstr_ptr(b"enabled\0"),
-                cstr_ptr(b"x\0")
-            ));
-            assert!(!snippet_config_set_text(
-                config,
-                cstr_ptr(b"allowedTracingUrls\0"),
-                cstr_ptr(b" , \0")
-            ));
-            assert!(!snippet_config_append_string(
-                config,
-                cstr_ptr(b"site\0"),
-                cstr_ptr(b"x\0")
-            ));
-            assert!(!snippet_config_set_string(config, null(), cstr_ptr(b"x\0")));
-            assert!(!snippet_config_set_string(
-                null_mut_config(),
-                rate,
-                cstr_ptr(b"x\0")
-            ));
-
-            let text = snippet_text(stable_config_snippet_create_with_config(null(), config));
-            snippet_config_cleanup(config);
-            assert!(!text.contains("sessionSampleRate"), "{text}");
-            assert!(text.contains(r#""applicationId":"app""#), "{text}");
-        }
-    }
-
-    fn null_mut_config() -> *mut SnippetConfig {
-        return core::ptr::null_mut();
-    }
-
-    #[test]
-    fn disabled_setting_reports_rum_disabled() {
-        unsafe {
-            let config = snippet_config_create();
+            let first = stable_config_snippet_create_with_config(null(), config);
             assert!(snippet_config_set_text(
                 config,
-                cstr_ptr(b"enabled\0"),
-                cstr_ptr(b"false\0")
+                urls,
+                c" https://c , , https://d ".as_ptr()
             ));
-            let snippet = stable_config_snippet_create_with_config(null(), config);
+            let second = stable_config_snippet_create_with_config(null(), config);
             snippet_config_cleanup(config);
-            assert_eq!((*snippet).error_code, 0);
-            assert_eq!((*snippet).rum_enabled, RUM_ENABLED_FALSE);
-            snippet_cleanup(snippet);
+
+            let json = cr#"{"majorVersion":5,"rum":{"applicationId":"app","clientToken":"tok",
+                "sessionSampleRate":12.5,"trackResources":true,"trackLongTasks":true,
+                "allowedTracingUrls":["https://a","https://b"],"sessionReplaySampleRate":50,
+                "service":"42","futureOption":"false"}}"#;
+            assert_eq!(
+                snippet_bytes(first),
+                snippet_bytes(snippet_create_from_json(json.as_ptr()))
+            );
+            let text = String::from_utf8(snippet_bytes(second)).unwrap();
+            assert!(text.contains(r#""allowedTracingUrls":["https://c","https://d"]"#));
         }
     }
 
     #[test]
-    fn missing_credentials_fail_validation() {
+    fn rejected_updates_leave_existing_values_unchanged() {
+        unsafe {
+            let config = credentials();
+            let rate = c"sessionSampleRate".as_ptr();
+            let urls = c"allowedTracingUrls".as_ptr();
+            let version = c"majorVersion".as_ptr();
+            assert!(snippet_config_set_number(config, rate, 20.0));
+            assert!(snippet_config_set_text(config, version, c"5".as_ptr()));
+            assert!(snippet_config_append_string(
+                config,
+                urls,
+                c"https://a".as_ptr()
+            ));
+            let before = stable_config_snippet_create_with_config(null(), config);
+
+            for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                assert!(!snippet_config_set_number(config, rate, value));
+                assert!(!snippet_config_set_number(
+                    config,
+                    c"future".as_ptr(),
+                    value
+                ));
+            }
+            for value in [-1.0, 5.5, f64::from(u32::MAX) + 1.0] {
+                assert!(!snippet_config_set_number(config, version, value));
+            }
+            assert!(!snippet_config_set_text(config, rate, c"abc".as_ptr()));
+            assert!(!snippet_config_set_bool(config, rate, true));
+            assert!(!snippet_config_set_text(config, urls, c" , ".as_ptr()));
+            assert!(!snippet_config_set_string(config, urls, c"x".as_ptr()));
+            assert!(!snippet_config_append_string(
+                config,
+                c"site".as_ptr(),
+                c"x".as_ptr()
+            ));
+            let after = stable_config_snippet_create_with_config(null(), config);
+            snippet_config_cleanup(config);
+            assert_eq!(snippet_bytes(before), snippet_bytes(after));
+        }
+    }
+
+    #[test]
+    fn null_and_invalid_utf8_arguments_are_rejected() {
         unsafe {
             let config = snippet_config_create();
-            let snippet = stable_config_snippet_create_with_config(null(), config);
+            let service = c"service".as_ptr();
+            let invalid = c"\xff".as_ptr();
+            assert!(!snippet_config_set_string(
+                null_mut(),
+                service,
+                c"x".as_ptr()
+            ));
+            for bad in [null(), invalid] {
+                assert!(!snippet_config_set_string(config, service, bad));
+                assert!(!snippet_config_set_text(config, bad, c"x".as_ptr()));
+                assert!(!snippet_config_append_string(config, service, bad));
+            }
             snippet_config_cleanup(config);
-            assert_eq!((*snippet).error_code, 5);
+            snippet_config_cleanup(null_mut());
+
+            let stable =
+                stable_config_read_with_paths(c"browser-sdk".as_ptr(), false, invalid, null());
+            assert_eq!((*stable).error_code, 8);
+            assert!(stable_config_get(stable, service).is_null());
+            let snippet = stable_config_snippet_create_with_config(stable, null());
+            assert_eq!((*snippet).error_code, 8);
             snippet_cleanup(snippet);
+            stable_config_cleanup(stable);
+        }
+    }
+
+    #[test]
+    fn absent_empty_and_disabled_settings_are_distinct() {
+        unsafe {
+            let absent = stable_config_snippet_create_with_config(null(), null());
+            assert_eq!((*absent).error_code, 10);
+            snippet_cleanup(absent);
+
+            let config = snippet_config_create();
+            let empty = stable_config_snippet_create_with_config(null(), config);
+            assert_eq!((*empty).error_code, 5);
+            snippet_cleanup(empty);
+
+            assert!(snippet_config_set_text(
+                config,
+                c"enabled".as_ptr(),
+                c"false".as_ptr()
+            ));
+            let disabled = stable_config_snippet_create_with_config(null(), config);
+            snippet_config_cleanup(config);
+            assert_eq!((*disabled).error_code, 0);
+            assert_eq!((*disabled).rum_enabled, RUM_ENABLED_FALSE);
+            assert_eq!((*disabled).length, 0);
+            snippet_cleanup(disabled);
         }
     }
 
     #[test]
     fn settings_overlay_stable_config_and_host_keys_are_readable() {
-        extern crate std;
-        let path = std::env::temp_dir().join("snippet_config_test_application_monitoring.yaml");
+        use std::ffi::CString;
+        let path =
+            std::env::temp_dir().join(format!("snippet-config-{}.yaml", rand::random::<u64>()));
         std::fs::write(
             &path,
             "apm_configuration_default:\n  DD_RUM_APPLICATION_ID: stable-app\n  \
@@ -369,32 +392,34 @@ mod tests {
              DD_RUM_INJECTION_STRATEGY: head_open_tag\n",
         )
         .unwrap();
-        let path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
-        let missing = cstr_ptr(b"/nonexistent/application_monitoring.yaml\0");
+        let local = CString::new(path.to_str().unwrap()).unwrap();
+        let missing = CString::new(path.with_extension("missing").to_str().unwrap()).unwrap();
         unsafe {
-            let stable = crate::stable_config_read_with_paths(
-                cstr_ptr(b"browser-sdk\0"),
+            let stable = stable_config_read_with_paths(
+                c"browser-sdk".as_ptr(),
                 false,
-                path.as_ptr(),
-                missing,
+                local.as_ptr(),
+                missing.as_ptr(),
             );
+            std::fs::remove_file(path).unwrap();
             assert_eq!((*stable).error_code, 0);
-            let strategy =
-                crate::stable_config_get(stable, cstr_ptr(b"DD_RUM_INJECTION_STRATEGY\0"));
-            assert_eq!(CStr::from_ptr(strategy).to_str(), Ok("head_open_tag"));
-            assert!(crate::stable_config_get(stable, cstr_ptr(b"DD_RUM_SITE\0")).is_null());
+            let strategy = stable_config_get(stable, c"DD_RUM_INJECTION_STRATEGY".as_ptr());
+            assert!(!strategy.is_null());
+            assert!(stable_config_get(stable, c"DD_RUM_SITE".as_ptr()).is_null());
 
             let config = snippet_config_create();
             assert!(snippet_config_set_text(
                 config,
-                cstr_ptr(b"service\0"),
-                cstr_ptr(b"iis-svc\0")
+                c"service".as_ptr(),
+                c"custom".as_ptr()
             ));
-            let text = snippet_text(stable_config_snippet_create_with_config(stable, config));
+            let snippet = stable_config_snippet_create_with_config(stable, config);
             snippet_config_cleanup(config);
-            crate::stable_config_cleanup(stable);
-            assert!(text.contains(r#""applicationId":"stable-app""#), "{text}");
-            assert!(text.contains(r#""service":"iis-svc""#), "{text}");
+            assert_eq!(CStr::from_ptr(strategy), c"head_open_tag");
+            stable_config_cleanup(stable);
+            let text = String::from_utf8(snippet_bytes(snippet)).unwrap();
+            assert!(text.contains(r#""applicationId":"stable-app""#));
+            assert!(text.contains(r#""service":"custom""#));
         }
     }
 }

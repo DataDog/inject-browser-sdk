@@ -137,7 +137,7 @@ pub struct StableConfig {
     pub error_code: u8,
     /// The error message. `NULL` when the read succeeded.
     pub error_message: *const c_char,
-    /// Whether no configuration entry matched this process.
+    /// Whether no supported RUM option matched. Host keys may still be available.
     pub is_empty: bool,
 }
 
@@ -233,8 +233,8 @@ pub unsafe extern "C" fn stable_config_read(
 }
 
 /// Read stable configuration with optional explicit source paths. A NULL path
-/// uses the normal platform path. IIS uses explicit paths only for isolated
-/// worker-process tests; parsing and priority remain in libdd-library-config.
+/// uses the platform default for that source. Paths must be UTF-8. The same
+/// precedence and ownership rules apply as for [`stable_config_read`].
 ///
 /// # Safety
 ///
@@ -247,41 +247,23 @@ pub unsafe extern "C" fn stable_config_read_with_paths(
     local_path: *const c_char,
     fleet_path: *const c_char,
 ) -> *mut StableConfig {
-    if language.is_null() {
-        return StableConfigInternal::new(Err(Error::FfiNullPointer(String::from("language"))))
-            .into_public_ptr();
-    }
-
-    let language_cstr = CStr::from_ptr(language);
-    let language_str = match cstr_to_str(language_cstr, "language") {
-        Ok(s) => s,
-        Err(e) => return StableConfigInternal::new(Err(e)).into_public_ptr(),
+    let read = || {
+        let optional_str = |ptr: *const c_char, field: &str| {
+            if ptr.is_null() {
+                return Ok(None);
+            }
+            return cstr_to_str(CStr::from_ptr(ptr), field).map(Some);
+        };
+        let language = optional_str(language, "language")?
+            .ok_or_else(|| return Error::FfiNullPointer(String::from("language")))?;
+        return read_stable_config_with_paths(
+            language,
+            debug_logs,
+            optional_str(local_path, "local_path")?,
+            optional_str(fleet_path, "fleet_path")?,
+        );
     };
-
-    let local_path = if local_path.is_null() {
-        None
-    } else {
-        match cstr_to_str(CStr::from_ptr(local_path), "local_path") {
-            Ok(path) => Some(path),
-            Err(e) => return StableConfigInternal::new(Err(e)).into_public_ptr(),
-        }
-    };
-    let fleet_path = if fleet_path.is_null() {
-        None
-    } else {
-        match cstr_to_str(CStr::from_ptr(fleet_path), "fleet_path") {
-            Ok(path) => Some(path),
-            Err(e) => return StableConfigInternal::new(Err(e)).into_public_ptr(),
-        }
-    };
-
-    return StableConfigInternal::new(read_stable_config_with_paths(
-        language_str,
-        debug_logs,
-        local_path,
-        fleet_path,
-    ))
-    .into_public_ptr();
+    return StableConfigInternal::new(read()).into_public_ptr();
 }
 
 /// Build a snippet from an already-read [`StableConfig`]. Does no file I/O.
@@ -334,8 +316,9 @@ pub(crate) unsafe fn build_snippet(
 }
 
 /// The stable-configuration value of `key` matched for this process, or NULL
-/// when unset. For host settings outside the Browser SDK configuration, such
-/// as where the snippet is injected.
+/// when unset, the read failed, or the value contains a NUL byte. Host options
+/// are available even when `is_empty` is true. This reads the original value
+/// independently of any overlays used to build snippets.
 ///
 /// # Memory ownership
 ///

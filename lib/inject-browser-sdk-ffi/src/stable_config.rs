@@ -7,7 +7,6 @@
 use alloc::boxed::Box;
 use alloc::ffi::CString;
 use alloc::string::{String, ToString};
-use alloc::vec::Vec;
 use core::ffi::{c_char, CStr};
 use core::ptr::null;
 
@@ -151,29 +150,18 @@ struct StableConfigInternal {
     inner: Result<CoreStableConfig, Error>,
     // Owns the allocation referenced by `error_message` on the error path.
     _error_message_storage: Option<CString>,
-    // NUL-terminated copies of the matched entries, for `stable_config_get`.
-    values: Vec<(String, CString)>,
 }
 
 impl StableConfigInternal {
     fn new(result: Result<CoreStableConfig, Error>) -> Self {
         match result {
             Ok(config) => {
-                // A value holding a NUL byte cannot cross the C boundary; treat it as unset.
-                let values = config
-                    .entries()
-                    .filter_map(|(name, value)| {
-                        let value = CString::new(value).ok();
-                        return value.map(|value| return (String::from(name), value));
-                    })
-                    .collect();
                 return Self {
                     error_code: 0,
                     error_message: null(),
                     is_empty: config.is_empty(),
                     inner: Ok(config),
                     _error_message_storage: None,
-                    values,
                 };
             }
             Err(error) => {
@@ -191,7 +179,6 @@ impl StableConfigInternal {
                     is_empty: true,
                     inner: Err(error),
                     _error_message_storage: Some(error_message),
-                    values: Vec::new(),
                 };
             }
         }
@@ -275,8 +262,8 @@ pub unsafe extern "C" fn stable_config_read_with_paths(
 ///
 /// # Safety
 ///
-/// - `config` must be a non-NULL pointer returned by [`stable_config_read`] and
-///   not yet passed to [`stable_config_cleanup`].
+/// - `config` must be a live, non-NULL handle from [`stable_config_read`]
+///   or [`stable_config_read_with_paths`].
 /// - If `json_overlay` is non-null, it must point to a valid NUL-terminated C
 ///   string.
 #[no_mangle]
@@ -327,8 +314,9 @@ pub(crate) unsafe fn build_snippet(
 ///
 /// # Safety
 ///
-/// `config` must be NULL or a live handle from [`stable_config_read`]; `key`
-/// must be NULL or a NUL-terminated C string. Either NULL returns NULL.
+/// `config` must be NULL or a live handle from [`stable_config_read`] or
+/// [`stable_config_read_with_paths`]. `key` must be NULL or a NUL-terminated
+/// C string. Either NULL returns NULL.
 #[no_mangle]
 pub unsafe extern "C" fn stable_config_get(
     config: *const StableConfig,
@@ -341,19 +329,19 @@ pub unsafe extern "C" fn stable_config_get(
         return null();
     };
     return StableConfigInternal::borrow_public_ptr(config)
-        .values
-        .iter()
-        .find(|(name, _)| return name == key)
-        .map_or(null(), |(_, value)| return value.as_ptr());
+        .inner
+        .as_ref()
+        .ok()
+        .and_then(|stable| return stable.get_cstr(key))
+        .map_or(null(), CStr::as_ptr);
 }
 
-/// Free a [`StableConfig`] created by [`stable_config_read`]. Existing snippets
-/// remain valid.
+/// Free a [`StableConfig`]. Existing snippets remain valid.
 ///
 /// # Safety
 ///
-/// `config` must be a pointer returned by [`stable_config_read`] and not
-/// already freed. NULL is tolerated and does nothing.
+/// `config` must be a live handle from [`stable_config_read`] or
+/// [`stable_config_read_with_paths`]. NULL is tolerated and does nothing.
 #[no_mangle]
 pub unsafe extern "C" fn stable_config_cleanup(config: *mut StableConfig) {
     if config.is_null() {

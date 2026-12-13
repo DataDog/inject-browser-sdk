@@ -138,9 +138,10 @@ pub unsafe extern "C" fn snippet_config_append_string(
     return apply_string(config, name, value, ConfigurationOverlay::append_string);
 }
 
-/// Parse text according to the option name. Booleans accept true and false
-/// ignoring case. `allowedTracingUrls` splits on commas, trims whitespace
-/// and discards empty items. Unknown options keep the text as a string.
+/// Parse text according to the option name. Numbers and booleans ignore
+/// surrounding whitespace. Booleans accept true and false ignoring case.
+/// `allowedTracingUrls` splits on commas, trims whitespace and discards empty
+/// items. Strings and unknown options keep the original text.
 ///
 /// # Safety
 ///
@@ -177,7 +178,8 @@ pub unsafe extern "C" fn snippet_config_set_text(
 /// # Safety
 ///
 /// `settings` must be NULL or a live [`SnippetConfig`].
-/// `defaults` must be NULL or a live handle from [`crate::stable_config_read`].
+/// `defaults` must be NULL or a live handle from [`crate::stable_config_read`]
+/// or [`crate::stable_config_read_with_paths`].
 #[no_mangle]
 pub unsafe extern "C" fn snippet_config_build(
     settings: *const SnippetConfig,
@@ -371,28 +373,60 @@ mod tests {
         }
     }
 
-    #[test]
-    fn settings_overlay_stable_config_and_host_keys_are_readable() {
+    fn read_defaults(local: &str, fleet: Option<&str>) -> *mut StableConfig {
         use std::ffi::CString;
         let path =
             std::env::temp_dir().join(format!("snippet-config-{}.yaml", rand::random::<u64>()));
-        std::fs::write(
-            &path,
-            "apm_configuration_default:\n  DD_RUM_APPLICATION_ID: stable-app\n  \
-             DD_RUM_CLIENT_TOKEN: stable-tok\n  DD_RUM_SERVICE: stable-svc\n  \
-             DD_RUM_INJECTION_STRATEGY: head_open_tag\n",
-        )
-        .unwrap();
-        let local = CString::new(path.to_str().unwrap()).unwrap();
-        let missing = CString::new(path.with_extension("missing").to_str().unwrap()).unwrap();
-        unsafe {
-            let stable = stable_config_read_with_paths(
+        let managed = path.with_extension("fleet.yaml");
+        std::fs::write(&path, local).unwrap();
+        if let Some(yaml) = fleet {
+            std::fs::write(&managed, yaml).unwrap();
+        }
+        let local_path = CString::new(path.to_str().unwrap()).unwrap();
+        let fleet_path = CString::new(managed.to_str().unwrap()).unwrap();
+        let stable = unsafe {
+            stable_config_read_with_paths(
                 c"browser-sdk".as_ptr(),
                 false,
-                local.as_ptr(),
-                missing.as_ptr(),
-            );
-            std::fs::remove_file(path).unwrap();
+                local_path.as_ptr(),
+                fleet_path.as_ptr(),
+            )
+        };
+        std::fs::remove_file(path).unwrap();
+        if fleet.is_some() {
+            std::fs::remove_file(managed).unwrap();
+        }
+        return stable;
+    }
+
+    #[test]
+    fn fleet_host_option_wins_without_enabling_rum() {
+        let stable = read_defaults(
+            "apm_configuration_default:\n  DD_RUM_INJECTION_STRATEGY: head_close_tag\n",
+            Some("apm_configuration_default:\n  DD_RUM_INJECTION_STRATEGY: head_open_tag\n"),
+        );
+        unsafe {
+            assert_eq!((*stable).error_code, 0);
+            assert!((*stable).is_empty);
+            let strategy = stable_config_get(stable, c"DD_RUM_INJECTION_STRATEGY".as_ptr());
+            assert!(!strategy.is_null());
+            assert_eq!(CStr::from_ptr(strategy), c"head_open_tag");
+            let snippet = snippet_config_build(null(), stable);
+            assert_eq!((*snippet).error_code, 10);
+            snippet_cleanup(snippet);
+            stable_config_cleanup(stable);
+        }
+    }
+
+    #[test]
+    fn settings_overlay_stable_config_and_host_keys_are_readable() {
+        let stable = read_defaults(
+            "apm_configuration_default:\n  DD_RUM_APPLICATION_ID: stable-app\n  \
+             DD_RUM_CLIENT_TOKEN: stable-tok\n  DD_RUM_SERVICE: stable-svc\n  \
+             DD_RUM_SESSION_SAMPLE_RATE: 60\n  DD_RUM_INJECTION_STRATEGY: head_open_tag\n",
+            None,
+        );
+        unsafe {
             assert_eq!((*stable).error_code, 0);
             let strategy = stable_config_get(stable, c"DD_RUM_INJECTION_STRATEGY".as_ptr());
             assert!(!strategy.is_null());
@@ -402,7 +436,14 @@ mod tests {
             assert!(snippet_config_set_text(
                 config,
                 c"service".as_ptr(),
-                c"custom".as_ptr()
+                c" custom ".as_ptr()
+            ));
+            let rate = c"sessionSampleRate".as_ptr();
+            assert!(snippet_config_set_text(config, rate, c" 0 ".as_ptr()));
+            assert!(!snippet_config_set_text(
+                config,
+                rate,
+                c"30invalid".as_ptr()
             ));
             let snippet = snippet_config_build(config, stable);
             snippet_config_cleanup(config);
@@ -410,7 +451,8 @@ mod tests {
             stable_config_cleanup(stable);
             let text = String::from_utf8(snippet_bytes(snippet)).unwrap();
             assert!(text.contains(r#""applicationId":"stable-app""#));
-            assert!(text.contains(r#""service":"custom""#));
+            assert!(text.contains(r#""service":" custom ""#), "{text}");
+            assert!(text.contains(r#""sessionSampleRate":0.0"#), "{text}");
         }
     }
 }

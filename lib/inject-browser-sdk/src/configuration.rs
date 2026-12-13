@@ -151,10 +151,15 @@ impl ConfigurationOverlay {
     }
 
     /// Parse a configuration-file value using the same types as stable defaults.
-    /// Unknown options remain strings. Invalid input leaves the overlay unchanged.
+    /// Numeric and boolean options ignore surrounding whitespace. Strings,
+    /// including unknown options, are preserved. Invalid input leaves the overlay unchanged.
     pub fn set_text(&mut self, name: &str, text: &str) -> bool {
         if let Some(field) = self.field(name) {
-            return field.parse(name, text).is_ok();
+            let raw = match field {
+                Field::Text(_) => text,
+                _ => text.trim(),
+            };
+            return field.parse(name, raw).is_ok();
         }
         if name != "allowedTracingUrls" {
             return self.set_extra(name, text.into());

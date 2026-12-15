@@ -135,14 +135,19 @@ injector_IIS_build:
       optional: true
 
 # Never in tag pipelines: IIS_SIGN is set there, and only injector_IIS_build,
-# gated on check_injector_IIS_release_tree, may sign.
-manual_injector_IIS_build:
-  extends: .IIS_build
+# gated on check_injector_IIS_release_tree, may sign. Jobs needing a manual_*
+# job must not be broader: GitLab rejects the whole pipeline if a need is missing.
+.IIS_manual_when:
   rules:
     - if: $CI_COMMIT_TAG
       when: never
     - when: manual
       allow_failure: true
+
+manual_injector_IIS_build:
+  extends:
+    - .IIS_build
+    - .IIS_manual_when
 
 injector_IIS_unit_test:
   stage: test
@@ -283,8 +288,9 @@ go_e2e_deps:
     - .IIS_build_when
 
 manual_go_e2e_deps:
-  extends: .go_e2e_deps_template
-  when: manual
+  extends:
+    - .go_e2e_deps_template
+    - .IIS_manual_when
 
 .injector_IIS_e2e_test_template:
   stage: test
@@ -349,6 +355,7 @@ injector_IIS_e2e_test:
   needs: ["injector_IIS_build", "go_e2e_deps"]
 
 manual_injector_IIS_e2e_test:
-  extends: .injector_IIS_e2e_test_template
-  when: manual
+  extends:
+    - .injector_IIS_e2e_test_template
+    - .IIS_manual_when
   needs: ["manual_injector_IIS_build", "manual_go_e2e_deps"]

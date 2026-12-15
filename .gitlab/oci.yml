@@ -5,11 +5,18 @@
 injector_IIS_oci:
   stage: release
   extends: .IIS_build_when
+  # Same tests as publish_injector_IIS_s3: tag pipelines promote to prod.
   needs:
     - injector_IIS_build
     - job: injector_IIS_unit_test
       artifacts: false
+    - job: injector_IIS_unit_test_linux_wine
+      artifacts: false
     - job: injector_IIS_integration_test
+      artifacts: false
+    - job: injector_IIS_integration_test_msi
+      artifacts: false
+    - job: injector_IIS_e2e_test
       artifacts: false
   # Only pass what the child needs; one-pipeline sets its own variables.
   inherit:

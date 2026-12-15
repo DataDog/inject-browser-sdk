@@ -9,7 +9,7 @@ by hand-releasing an MSI. It is additive: the MSI keeps working unchanged.
 
 The package is built by libdatadog-build one-pipeline, in a child pipeline
 (`.gitlab/oci-package.yml`) that `injector_IIS_oci` starts after
-`injector_IIS_build` and the IIS unit and integration tests.
+`injector_IIS_build` and the IIS tests.
 
 - `.gitlab/prepare-oci-package.sh` stages the files that `injector_IIS_build`
   produced. It never builds or signs anything: the Linux packaging job cannot sign.
@@ -22,8 +22,9 @@ The package is built by libdatadog-build one-pipeline, in a child pipeline
 - Every pipeline that builds the IIS injector pushes the package to the internal
   registry (`oci-internal-publish`).
 - Promotion to staging and production goes through `agent-release-management`
-  (`promote-oci-to-*`). Those jobs are manual and only exist on `iis-X.Y.Z` tag
-  pipelines, so an unsigned package is never promoted.
+  (`promote-oci-to-*`). Those jobs only exist on `iis-X.Y.Z` tag pipelines, so
+  an unsigned package is never promoted. `promote-oci-to-prod` runs
+  automatically once the IIS tests passed; staging and prod-beta are manual.
 - The libdatadog-build update campaign keeps `.gitlab/one-pipeline.locked.yml`
   up to date.
 

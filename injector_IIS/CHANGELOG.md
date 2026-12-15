@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.5.1](https://github.com/DataDog/inject-browser-sdk/compare/iis-1.5.0...iis-1.5.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* **ci:** keep manual IIS e2e jobs out of tag pipelines ([#213](https://github.com/DataDog/inject-browser-sdk/issues/213)) ([3bdecee](https://github.com/DataDog/inject-browser-sdk/commit/3bdecee57c2f91c5dbb418d9d5541fd2538904db))
+
 ## [1.5.0](https://github.com/DataDog/inject-browser-sdk/compare/iis-1.4.0...iis-1.5.0) (2026-12-11)
 
 

@@ -66,7 +66,8 @@ SERIALIZE = r"""
     node.nodeType === Node.ELEMENT_NODE && node.namespaceURI === HTML && node.localName === name;
 
   // Children, text nodes adjacent once `skip` is removed merged, and in significant mode without
-  // the comments and blank text of the document, the `<html>` and the `<head>` elements.
+  // the comments and blank text of the document, the `<html>` and the `<head>` elements. The
+  // processing instructions Chrome makes of `<?…>` bogus comments count as comments.
   function children(node, skip, significant) {
     const out = [];
     for (const child of node.childNodes) {
@@ -80,7 +81,10 @@ SERIALIZE = r"""
     }
     if (significant && (node.nodeType === Node.DOCUMENT_NODE || isHtml(node, "html") || isHtml(node, "head"))) {
       return out.filter((child) =>
-        typeof child === "string" ? !blank(child) : child.nodeType !== Node.COMMENT_NODE);
+        typeof child === "string"
+          ? !blank(child)
+          : child.nodeType !== Node.COMMENT_NODE &&
+            child.nodeType !== Node.PROCESSING_INSTRUCTION_NODE);
     }
     return out;
   }

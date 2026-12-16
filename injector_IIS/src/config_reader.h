@@ -12,16 +12,17 @@
 #include "logger.h"
 #include "module_context.h"
 
+#include <memory>
 #include <optional>
 #include <string>
-#include <unordered_map>
 
 namespace datadog::rum {
 
-struct RumConfig {  // NOLINT(bugprone-exception-escape)
-  // Unset lets stable configuration choose.
-  std::optional<int> version;
-  std::unordered_map<std::string, std::string> sdk_options;
+struct RumConfig {
+  // Null means web.config supplied no snippet options. Rust then distinguishes
+  // an absent configuration from an incomplete one.
+  std::unique_ptr<SnippetConfig, decltype(&snippet_config_cleanup)> settings{
+      nullptr, &snippet_config_cleanup};
   // Where the snippet is injected. Configures the module rather than the Browser SDK, so it is
   // read as its own attribute instead of going through the `option` collection.
   InjectionStrategy injection_strategy = InjectionStrategy::HeadCloseTag;

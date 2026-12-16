@@ -8,9 +8,12 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::mem;
 
+#[cfg(any(anneal, kani, test))]
+mod byte_search;
 mod encoding;
 mod fsm;
 mod parser;
+mod runs;
 
 use fsm::{check_charset_safety, CharsetVerdict, Strategy};
 use parser::{HeadPoint, HeadScanner, Placement};

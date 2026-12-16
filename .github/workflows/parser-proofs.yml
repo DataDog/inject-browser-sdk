@@ -1,0 +1,48 @@
+name: parser-proofs
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/parser-proofs.yml
+      - Cargo.toml
+      - Cargo.lock
+      - Makefile
+      - rust-toolchain.toml
+      - lib/inject-browser-sdk/Cargo.toml
+      - lib/inject-browser-sdk/proof*/**
+      - lib/inject-browser-sdk/src/lib.rs
+      - lib/inject-browser-sdk/src/injector.rs
+      - lib/inject-browser-sdk/src/injector/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  anneal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Install Anneal
+        run: |
+          cargo +stable install cargo-anneal --version 0.2.0-alpha.17 --locked
+          cargo anneal setup
+      - run: make verify-parser-anneal
+      - name: Test the parser with the scalar searches
+        run: RUSTFLAGS='--cfg anneal' cargo test --locked -p inject-browser-sdk
+
+  kani:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Install Kani
+        run: |
+          cargo +stable install kani-verifier --version 0.68.0 --locked
+          cargo kani setup
+      - run: make verify-parser-kani

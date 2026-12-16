@@ -86,6 +86,76 @@ ORACLE_DUMP_INPUT=fuzz/artifacts/tree_oracle cargo test -p inject-browser-sdk --
   oracle_dump -- --nocapture
 ```
 
+## Parser proofs
+
+On x86-64 Linux, install the tools pinned in `.github/workflows/parser-proofs.yml` and run
+`make verify-parser`. Keep running the corpus, split-point and browser-oracle tests too.
+
+- `make verify-parser-anneal` checks the Lean proofs against the Rust MIR of 16 FSM gates and
+  transitions (`lib/inject-browser-sdk/proof/`) and six scalar first-match and skip functions
+  (`proof_byte_search/`). `RUSTFLAGS='--cfg anneal' cargo test -p inject-browser-sdk` selects
+  the scalar functions in the parser as well.
+- `make verify-parser-kani` checks production Rust, including SSE2, with unwinding assertions
+  enabled. The `unbounded_` group uses induction rather than unwinding the document. The remaining
+  bounds are for fixed buffers, primitive operations and the `head_` and `prescan_` regression cases.
+
+### From a SIMD block to a silent skip
+
+On x86-64 with SSE2, `Run::prefix` uses `memchr`'s SSE2 searchers on whole 16-byte blocks and
+checks tail bytes individually. The block size is not a document or chunk limit. Fixing the
+backend avoids relying on runtime dispatch, but can be slower than a whole-slice `memchr` call
+on long runs. `Run::stops` also handles whitespace, long names and attribute delimiters. The
+encoding search shares this driver.
+
+1. `search_block_` checks the real one- and two-needle searches and the three comment delimiters
+   at every alignment modulo 16. `Run::block_result` checks the `Option` and calls `first_match`:
+   the result is in bounds, stops on a delimiter or at the end, and rules out a match at an
+   arbitrary earlier **probe**. `search_block_contract_matches_anneal` runs the same Rust
+   `skip_to`, `skip_to2` and `skip_to3` bodies verified by Anneal. It checks their answers at
+   arbitrary probes and compares the block model against them at the scalar answer. This probe
+   suffices: a shorter candidate stops before the first delimiter, a longer one skips it. Lean
+   checks the same uniqueness law for every slice as part of `silentSkip` (`firstMatchProbe`).
+2. `unbounded_prefix` uses Kani's loop invariants on the production block and tail loops. Before
+   each iteration, the cursor is in bounds and a probe behind the cursor has not matched. The
+   harness makes the probe arbitrary. The block model checks the call's preconditions and uses
+   `block_result` at the block-relative probe. Each continuing iteration advances by 16 or 1;
+   every return must satisfy `first_match`. A cover check exercises a vectorized result beyond
+   byte 47. Slices must have non-wrapping addresses in CBMC's pointer model (`--object-bits 10`
+   leaves 54 offset bits); document offsets must fit `usize`.
+3. `unbounded_skip_matches_steps` uses that same predicate at each consumed index. Its invariant
+   equates the entire tokenizer and cursor after repeated `step_token` calls with `advance` from
+   the original state. Each byte before the delimiter must emit no event. This checks the Rust
+   instance of the induction in Lean's `silentSkip` independently; Kani does not import a Lean
+   theorem or assume that a separately handwritten tokenizer model describes Rust.
+
+### Parser loops
+
+`parser_loop!` expands to a normal `while` in production. In the induction harnesses only, Kani
+stubs `inductive` to true. The macro checks the invariant at entry, replaces the listed mutable
+state with arbitrary typed values satisfying it, and executes the real guard and body. At the
+back edge it checks the invariant and strict progress **before** cutting that path. Guard-false,
+`break` and `return` paths go through the caller's postconditions. Keep the list of modified
+fields complete when changing a loop; this proof rule and the contract stubs are trusted glue.
+
+The event floor is the earliest position that pending markup or a character reference can report,
+otherwise the cursor. `TokenEvent::fits` bounds events by consecutive floors, allowing a broken
+split BOM to report text at zero in head-scan mode. `Cursor::returns` accounts for free whitespace
+and template depth. Only a start-tag name at `>` can leave the cursor in place, and it must set
+`name_checked`. The scanner therefore measures progress by `2 * index + name_checked`.
+
+- `token_` checks initialization, arbitrary single-byte steps, fixed buffers and fast updates.
+  `unbounded_fast_paths` uses only the bound on prefix length to check the name and attribute
+  loops. `unbounded_next_event` combines the fast-path and step postconditions in all modes.
+- `unbounded_scanner`, `unbounded_walk` and `unbounded_prescan` consume that same `next_event`
+  postcondition. They check chunk accounting, placement and slice bounds, including the walk's
+  `WALK_LIMIT`. `event_` checks individual decisions including AMP rejection and body recovery.
+
+These are compositional safety and progress proofs, not an end-to-end HTML correctness theorem.
+The walk and prescan permit arbitrary answers from the metadata and encoding predicates they call.
+Other architectures and SIMD dispatch paths are not verified by the SSE2 harnesses. The test
+`bulk_matches_byte_steps_at_every_split` compares complete events and tokenizer states without
+proof stubs in all three modes.
+
 ## Linting
 
 Requires Docker. Install pre-commit hooks with [uv](https://docs.astral.sh/uv/):

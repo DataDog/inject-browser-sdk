@@ -7,17 +7,22 @@
 //! Unified `memchr`-accelerated streaming HTML tokenizer shared by [`super::HeadScanner`] and
 //! [`super::find_injection_point`].
 
-use memchr::{memchr, memchr2, memchr3};
-
-use super::super::encoding::{compare_case_insensitive, has_encoding_attributes};
+use super::super::encoding::has_encoding_attributes;
 use super::super::fsm::{
     comment_closes_on, next_template_depth, step_cdata_prefix, step_comment, step_markup_decl_open,
     step_raw_text_state, step_tag_position, tag_closes_on, CommentState, Context, MarkupDeclAction,
     RawTextAction, ScriptState, TagClass, TagPosition,
 };
+use super::super::runs::{is_tag_name_delimiter, is_whitespace, Run};
+
+#[cfg(kani)]
+pub(super) mod proofs;
+#[cfg(test)]
+mod tests;
 
 /// Scanning profile controlling which HTML constructs [`Tokenizer`] tracks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub(super) enum TokenizerMode {
     /// Streaming head search ([`super::HeadScanner`]): tracks BOM, `<!DOCTYPE html>`, AMP `<html>`
     /// attributes, and emits `StartTagName` as soon as a start tag's name ends.
@@ -30,7 +35,7 @@ pub(super) enum TokenizerMode {
     Prescan,
 }
 
-/// Control flow returned by a [`Tokenizer`] event callback.
+/// Control flow returned by a token event handler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ScanControl {
     Continue,
@@ -55,6 +60,8 @@ const MAX_DECLARATION: usize = 16;
 /// Longest attribute name of the `<html>` tag kept, to tell an AMP document: `amp4email`.
 const MAX_ATTRIBUTE: usize = 9;
 
+const BOM: &[u8] = b"\xEF\xBB\xBF";
+
 /// The attributes that make an `<html>` tag the root of an AMP document, whose rules forbid any
 /// script but its own: the snippet is kept out of one.
 const AMP_ATTRIBUTES: &[&[u8]] = &[
@@ -67,6 +74,7 @@ const AMP_ATTRIBUTES: &[&[u8]] = &[
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub(super) enum TokenizerState {
     Data,
     /// Just past a `<`.
@@ -101,6 +109,7 @@ pub(super) enum TokenizerState {
 
 /// Token events emitted by the unified streaming [`Tokenizer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub(super) enum TokenEvent {
     /// Non-whitespace text (or non-whitespace character reference, or stray `<`) starting at `at`.
     Text { at: usize },
@@ -135,7 +144,17 @@ pub(super) enum TokenEvent {
     RawTextEnd { end: usize },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+pub(super) struct Token {
+    pub(super) event: TokenEvent,
+    pub(super) depth: u32,
+    pub(super) chunk_end: usize,
+}
+
 /// Fixed-capacity ASCII-lowercased byte buffer with overflow tracking.
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+#[cfg_attr(any(kani, test), derive(Debug, Clone, PartialEq, Eq))]
 struct LowerBuf<const N: usize> {
     buf: [u8; N],
     len: usize,
@@ -169,12 +188,10 @@ impl<const N: usize> LowerBuf<N> {
     }
 
     #[inline]
-    fn extend_truncated(&mut self, bytes: &[u8]) {
-        let taken = bytes.len().min(N - self.len);
-        for (slot, byte) in self.buf[self.len..].iter_mut().zip(&bytes[..taken]) {
-            *slot = byte.to_ascii_lowercase();
+    fn push_truncated(&mut self, byte: u8) {
+        if self.len < N {
+            self.push(byte);
         }
-        self.len += taken;
     }
 
     #[inline]
@@ -194,6 +211,8 @@ impl<const N: usize> LowerBuf<N> {
 /// Tracks HTML tokenizer states across arbitrary chunk boundaries with O(1) fixed storage,
 /// delegating tag-attribute quoting and comment termination to [`super::super::fsm`] and accelerating
 /// bulk runs with `memchr`.
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+#[cfg_attr(any(kani, test), derive(Debug, Clone, PartialEq, Eq))]
 pub(super) struct Tokenizer {
     pub(super) state: TokenizerState,
     /// Number of bytes scanned so far, across every chunk.
@@ -335,271 +354,235 @@ impl Tokenizer {
         };
     }
 
-    /// Feeds `chunk` through the tokenizer, invoking `on_event` for each token event.
-    ///
-    /// Returns `Some(end_index)` if `on_event` returned [`ScanControl::Break`], where `end_index`
-    /// is the index within `chunk` just past the byte that triggered the break (or at the text byte
-    /// when broken during a `Data` skip).
-    pub(super) fn feed(
-        &mut self,
-        chunk: &[u8],
-        on_event: &mut dyn FnMut(&Self, TokenEvent) -> ScanControl,
-    ) -> Option<usize> {
-        let mut index = 0;
-        loop {
-            match self.skip(&chunk[index..], self.offset + index) {
-                SkipOutcome::Advanced(skipped) => index += skipped,
-                SkipOutcome::TextAt { at, advance } => {
-                    index += advance;
-                    if self.dispatch(TokenEvent::Text { at }, on_event) {
-                        self.offset += chunk.len();
-                        return Some(index);
+    /// Returns the next event with the enclosing template depth and chunk-relative stop position.
+    /// A `>` ending a name stays at `index` until the next call emits the tag end.
+    pub(super) fn next_event(&mut self, chunk: &[u8], index: &mut usize) -> Option<Token> {
+        #[cfg(kani)]
+        let entry = self.cursor(*index);
+        parser_loop!(
+            *index < chunk.len(),
+            [*self, *index],
+            entry.silent(self, *index, chunk.len()),
+            *index,
+            {
+                if *index + 1 < chunk.len() {
+                    self.skip_silent(chunk, index);
+                    if *index == chunk.len() {
+                        break;
                     }
-                    index = (index + 1).min(chunk.len());
-                    continue;
+                }
+                if let Some(token) = self.step_token(chunk[*index], index) {
+                    return Some(token);
                 }
             }
-            let Some(&byte) = chunk.get(index) else {
-                break;
-            };
-            if self.step(byte, self.offset + index, on_event) {
-                self.offset += chunk.len();
-                return Some(index + 1);
-            }
-            index += 1;
-        }
-        self.offset += chunk.len();
+        );
         return None;
     }
 
-    /// Skips runs of bytes that leave the tokenizer state unchanged using `memchr`.
     #[inline]
-    fn skip(&mut self, rest: &[u8], position: usize) -> SkipOutcome {
-        return match self.state {
-            TokenizerState::Plaintext => SkipOutcome::Advanced(rest.len()),
-            TokenizerState::Data
-                if rest.first() == Some(&b'<')
-                    && (self.mode != TokenizerMode::HeadScan || position >= 3) =>
-            {
-                SkipOutcome::Advanced(self.skip_data_tag(rest, position))
-            }
-            TokenizerState::Data if self.template_depth > 0 || self.ignore_text => {
-                SkipOutcome::Advanced(memchr(b'<', rest).unwrap_or(rest.len()))
-            }
-            TokenizerState::Data => self.skip_data_whitespace(rest, position),
-            TokenizerState::BogusComment
-                if self.mode == TokenizerMode::HeadScan || self.cdata_matched >= 7 =>
-            {
-                let skipped = memchr(b'>', rest).unwrap_or(rest.len());
-                if self.mode == TokenizerMode::HeadScan {
-                    self.declaration.extend_truncated(&rest[..skipped]);
-                }
-                SkipOutcome::Advanced(skipped)
-            }
+    fn skip_silent(&mut self, chunk: &[u8], index: &mut usize) {
+        if matches!(
+            self.state,
             TokenizerState::Tag {
-                closing,
                 position: TagPosition::TagName,
-            } => SkipOutcome::Advanced(self.skip_tag_name(rest, closing)),
-            TokenizerState::Tag {
-                closing,
-                mut position,
-            } if self.mode != TokenizerMode::HeadScan
-                || closing
-                || !self.name_is(b"html")
-                || self.template_depth > 0 =>
+                ..
+            }
+        ) && self.name.len < MAX_TAG_NAME
+        {
+            self.scan_name(chunk, index);
+        } else if let Some((closing, mut position)) = self.untracked_attributes() {
+            *index += scan_attributes(&chunk[*index..], &mut position);
+            self.state = TokenizerState::Tag { closing, position };
+        } else if let Some(run) = self.run(self.offset + *index) {
+            let count = run.prefix(&chunk[*index..]);
+            self.advance(run, count, index);
+        }
+    }
+
+    #[inline(always)]
+    fn step_token(&mut self, byte: u8, index: &mut usize) -> Option<Token> {
+        let depth = self.template_depth;
+        let position = self.offset + *index;
+        if matches!(self.state, TokenizerState::Data) && depth == 0 && !self.ignore_text {
+            if let Some(at) = self.step_text(byte, position) {
+                let chunk_end = *index;
+                *index += 1;
+                return Some(Token {
+                    event: TokenEvent::Text { at },
+                    depth,
+                    chunk_end,
+                });
+            }
+        }
+        let chunk_end = *index + 1;
+        let Some(event) = self.step(byte, position) else {
+            *index = chunk_end;
+            return None;
+        };
+        if byte != b'>' || !matches!(event, TokenEvent::StartTagName { .. }) {
+            *index = chunk_end;
+        }
+        return Some(Token {
+            event,
+            depth: depth.min(self.template_depth),
+            chunk_end,
+        });
+    }
+
+    #[inline]
+    fn step_text(&mut self, byte: u8, position: usize) -> Option<usize> {
+        if self.reading_bom(position) {
+            if byte == BOM[position] {
+                self.mark_length += 1;
+                self.free_whitespace += 1;
+                return None;
+            }
+            if position != 0 {
+                return Some(0);
+            }
+        }
+        if is_whitespace(byte) {
+            self.free_whitespace += 1;
+            return None;
+        }
+        return (!matches!(byte, b'<' | b'&')).then_some(position);
+    }
+
+    #[inline]
+    fn reading_bom(&self, position: usize) -> bool {
+        return self.mode == TokenizerMode::HeadScan
+            && position == self.mark_length
+            && position < BOM.len();
+    }
+
+    #[inline]
+    fn scan_name(&mut self, chunk: &[u8], index: &mut usize) {
+        #[cfg(kani)]
+        let start = *index;
+        parser_loop!(
+            *index < chunk.len(),
+            [*index, self.name],
+            start <= *index && *index <= chunk.len() && self.name.len <= MAX_TAG_NAME,
+            *index,
             {
-                let skipped = scan_tag_to_close(rest, &mut position);
-                self.state = TokenizerState::Tag { closing, position };
-                SkipOutcome::Advanced(skipped)
-            }
-            TokenizerState::Tag {
-                position: TagPosition::QuotedDouble,
-                ..
-            } => SkipOutcome::Advanced(memchr(b'"', rest).unwrap_or(rest.len())),
-            TokenizerState::Tag {
-                position: TagPosition::QuotedSingle,
-                ..
-            } => SkipOutcome::Advanced(memchr(b'\'', rest).unwrap_or(rest.len())),
-            TokenizerState::Comment(_) => {
-                let skipped = memchr3(b'-', b'!', b'>', rest).unwrap_or(rest.len());
-                if skipped != 0 {
-                    self.state = TokenizerState::Comment(CommentState::Text);
+                if !self.push_name_byte(chunk[*index]) {
+                    break;
                 }
-                SkipOutcome::Advanced(skipped)
+                *index += 1;
             }
-            TokenizerState::RawText { script } if !self.recent_holds_sequence_start() => {
-                SkipOutcome::Advanced(self.skip_raw_text(rest, script))
-            }
-            _ => SkipOutcome::Advanced(0),
+        );
+    }
+
+    #[inline]
+    fn push_name_byte(&mut self, byte: u8) -> bool {
+        if self.name.len == MAX_TAG_NAME || self.name.overflow || is_tag_name_delimiter(byte) {
+            return false;
+        }
+        self.name.push(byte);
+        return true;
+    }
+
+    #[inline(always)]
+    fn untracked_attributes(&self) -> Option<(bool, TagPosition)> {
+        let TokenizerState::Tag { closing, position } = self.state else {
+            return None;
         };
+        if position == TagPosition::TagName {
+            return None;
+        }
+        let tracking_amp = !closing
+            && self.mode == TokenizerMode::HeadScan
+            && self.template_depth == 0
+            && self.name_is(b"html");
+        return (!tracking_amp).then_some((closing, position));
     }
 
-    #[inline]
-    fn skip_data_tag(&mut self, rest: &[u8], position: usize) -> usize {
-        let (closing, first, start) = match rest {
-            [b'<', b1, ..] if b1.is_ascii_alphabetic() => (false, *b1, 2),
-            [b'<', b'/', b2, ..] if b2.is_ascii_alphabetic() => (true, *b2, 3),
-            _ => return 0,
-        };
-        self.open_markup(position);
-        self.name.push(first);
-        let mut consumed = start + self.scan_tag_name(&rest[start..]);
-        let mut tag_pos = TagPosition::TagName;
-        if closing || self.mode != TokenizerMode::HeadScan {
-            if consumed < rest.len() && !is_tag_name_delimiter(rest[consumed]) {
-                self.name.overflow = true;
-            }
-            consumed += scan_tag_to_close(&rest[consumed..], &mut tag_pos);
-        }
-        self.state = TokenizerState::Tag {
-            closing,
-            position: tag_pos,
-        };
-        return consumed;
-    }
-
-    #[inline]
-    fn skip_data_whitespace(&mut self, rest: &[u8], position: usize) -> SkipOutcome {
-        let skipped = memchr2(b'<', b'&', rest).unwrap_or(rest.len());
-        let markup_follows = skipped < rest.len();
-        if let Some(text) = self.text_start(&rest[..skipped], position, markup_follows) {
-            return SkipOutcome::TextAt {
-                at: text,
-                advance: text.saturating_sub(position),
-            };
-        }
-        self.free_whitespace += skipped;
-        return SkipOutcome::Advanced(skipped);
-    }
-
-    #[inline]
-    fn scan_tag_name(&mut self, rest: &[u8]) -> usize {
-        let mut i = 0;
-        while i < rest.len() && self.name.len < MAX_TAG_NAME && !is_tag_name_delimiter(rest[i]) {
-            self.name.push(rest[i]);
-            i += 1;
-        }
-        return i;
-    }
-
-    #[inline]
-    fn skip_tag_name(&mut self, rest: &[u8], closing: bool) -> usize {
-        let i = self.scan_tag_name(rest);
-        if i != 0 || (!closing && self.mode == TokenizerMode::HeadScan && !self.name_checked) {
-            return i;
-        }
-        let skipped = rest
-            .iter()
-            .position(|&b| return is_tag_name_delimiter(b))
-            .unwrap_or(rest.len());
-        if skipped != 0 {
-            self.name.overflow = true;
-        }
-        return skipped;
-    }
-
-    #[inline]
-    fn skip_raw_text(&mut self, rest: &[u8], mut script: ScriptState) -> usize {
-        let is_script = self.name_is(b"script");
-        let safe_limit = rest.len().saturating_sub(MAX_RECENT);
-        let next_candidate = |slice: &[u8]| {
-            return match is_script {
-                true => memchr2(b'<', b'-', slice).unwrap_or(slice.len()),
-                false => memchr(b'<', slice).unwrap_or(slice.len()),
-            };
-        };
-
-        let mut i = next_candidate(rest);
-        while i < safe_limit {
-            if is_script {
-                if script == ScriptState::Data && rest[i..].starts_with(b"<!--") {
-                    script = ScriptState::Escaped;
-                    i += 2;
-                    continue;
-                }
-                if script != ScriptState::Data && rest[i..].starts_with(b"-->") {
-                    script = ScriptState::Data;
-                    i += 3;
-                    continue;
-                }
-                if script == ScriptState::Escaped
-                    && is_raw_tag_named(&rest[i + 1..], false, b"script")
-                {
-                    script = ScriptState::DoubleEscaped;
-                    i += 8;
-                    continue;
-                }
-            }
-            if rest[i] == b'<' && is_raw_tag_named(&rest[i + 1..], true, self.name.as_slice()) {
-                if is_script && script == ScriptState::DoubleEscaped {
-                    script = ScriptState::Escaped;
-                    i += 3 + self.name.len;
-                    continue;
-                }
-                break;
-            }
-            i += 1;
-            i += next_candidate(&rest[i..]);
-        }
-        if i != 0 {
-            self.recent_length = 0;
-            self.state = TokenizerState::RawText { script };
-        }
-        return i;
-    }
-
-    /// Dispatches `event` to `on_event`, returning `true` if scanning should stop.
-    #[inline]
-    fn dispatch(
-        &mut self,
-        event: TokenEvent,
-        on_event: &mut dyn FnMut(&Self, TokenEvent) -> ScanControl,
-    ) -> bool {
-        return match on_event(self, event) {
-            ScanControl::Continue => false,
-            ScanControl::ContinueIgnoreText => {
-                self.ignore_text = true;
-                false
-            }
-            ScanControl::Break => true,
-        };
-    }
-
-    /// Consumes a single byte at document `offset`, returning `true` if scanning should stop.
-    #[inline]
-    fn step(
-        &mut self,
-        byte: u8,
-        offset: usize,
-        on_event: &mut dyn FnMut(&Self, TokenEvent) -> ScanControl,
-    ) -> bool {
+    #[inline(always)]
+    fn run(&self, position: usize) -> Option<Run> {
         return match self.state {
-            TokenizerState::Plaintext => false,
+            TokenizerState::Plaintext => Some(Run::All),
+            TokenizerState::Data if self.template_depth > 0 || self.ignore_text => {
+                Some(Run::Until(b'<'))
+            }
+            TokenizerState::Data if !self.reading_bom(position) => Some(Run::Whitespace),
+            TokenizerState::BogusComment => {
+                let inert = match self.mode {
+                    TokenizerMode::HeadScan => self.declaration.len == MAX_DECLARATION,
+                    _ => self.cdata_matched >= 7,
+                };
+                inert.then_some(Run::Until(b'>'))
+            }
+            TokenizerState::Comment(_) => Some(Run::Comment),
+            TokenizerState::RawText { script } if self.recent_length == 0 => {
+                if script != ScriptState::Data && self.name_is(b"script") {
+                    Some(Run::Either(b'<', b'-'))
+                } else {
+                    Some(Run::Until(b'<'))
+                }
+            }
+            TokenizerState::Tag { closing, position } => match position {
+                TagPosition::QuotedDouble => Some(Run::Until(b'"')),
+                TagPosition::QuotedSingle => Some(Run::Until(b'\'')),
+                TagPosition::TagName
+                    if self.name.len == MAX_TAG_NAME
+                        && (closing
+                            || self.mode != TokenizerMode::HeadScan
+                            || self.name_checked) =>
+                {
+                    Some(Run::LongName)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+    }
+
+    #[inline]
+    fn advance(&mut self, run: Run, count: usize, index: &mut usize) {
+        if count == 0 {
+            return;
+        }
+        match run {
+            Run::Whitespace => self.free_whitespace += count,
+            Run::LongName => self.name.overflow = true,
+            Run::Comment => self.state = TokenizerState::Comment(CommentState::Text),
+            Run::All | Run::Until(_) | Run::Either(..) | Run::Attribute => {}
+        }
+        *index += count;
+    }
+
+    #[inline]
+    pub(super) fn ignore_text(&mut self) {
+        self.ignore_text = true;
+    }
+
+    #[inline(always)]
+    fn step(&mut self, byte: u8, offset: usize) -> Option<TokenEvent> {
+        return match self.state {
+            TokenizerState::Plaintext => None,
             TokenizerState::Data => {
                 self.step_data(byte, offset);
-                false
+                None
             }
             TokenizerState::CharacterReference { name, length } => {
-                self.step_character_reference(name, length, byte, offset, on_event)
+                self.step_character_reference(name, length, byte, offset)
             }
-            TokenizerState::TagOpen => self.step_tag_open(byte, offset, on_event),
+            TokenizerState::TagOpen => self.step_tag_open(byte, offset),
             TokenizerState::EndTagOpen => {
                 self.step_end_tag_open(byte);
-                false
+                None
             }
             TokenizerState::Tag { closing, position } => {
-                self.step_tag(closing, position, byte, offset, on_event)
+                self.step_tag(closing, position, byte, offset)
             }
             TokenizerState::MarkupDeclarationOpen { dashes } => {
-                self.step_markup_decl_open(dashes, byte, offset, on_event)
+                self.step_markup_decl_open(dashes, byte, offset)
             }
             TokenizerState::Comment(comment_state) => {
-                self.step_comment_state(comment_state, byte, offset, on_event)
+                self.step_comment_state(comment_state, byte, offset)
             }
-            TokenizerState::BogusComment => self.step_bogus_comment(byte, offset, on_event),
-            TokenizerState::RawText { script } => {
-                self.step_raw_text(script, byte, offset, on_event)
-            }
+            TokenizerState::BogusComment => self.step_bogus_comment(byte, offset),
+            TokenizerState::RawText { script } => self.step_raw_text(script, byte, offset),
         };
     }
 
@@ -625,8 +608,7 @@ impl Tokenizer {
         length: usize,
         byte: u8,
         offset: usize,
-        on_event: &mut dyn FnMut(&Self, TokenEvent) -> ScanControl,
-    ) -> bool {
+    ) -> Option<TokenEvent> {
         let continues = byte.is_ascii_alphanumeric() || (length == 0 && byte == b'#');
         if continues && length < MAX_REFERENCE {
             name[length] = byte;
@@ -634,34 +616,27 @@ impl Tokenizer {
                 name,
                 length: length + 1,
             };
-            return false;
+            return None;
         }
         self.state = TokenizerState::Data;
         if !is_whitespace_reference(&name[..length], byte == b';') {
-            return self.dispatch(
-                TokenEvent::Text {
-                    at: self.markup_start,
-                },
-                on_event,
-            );
+            return Some(TokenEvent::Text {
+                at: self.markup_start,
+            });
         }
         if byte == b';' {
-            return false;
+            return None;
         }
         if !matches!(byte, b'<' | b'&' | b'\t' | b'\n' | b'\x0C' | b'\r' | b' ') {
-            return self.dispatch(TokenEvent::Text { at: offset }, on_event);
+            return Some(TokenEvent::Text { at: offset });
         }
         // The whitespace reference ends before this byte, which is read as Data.
-        return self.step(byte, offset, on_event);
+        self.step_data(byte, offset);
+        return None;
     }
 
     #[inline]
-    fn step_tag_open(
-        &mut self,
-        byte: u8,
-        offset: usize,
-        on_event: &mut dyn FnMut(&Self, TokenEvent) -> ScanControl,
-    ) -> bool {
+    fn step_tag_open(&mut self, byte: u8, offset: usize) -> Option<TokenEvent> {
         match byte {
             b'!' => self.state = TokenizerState::MarkupDeclarationOpen { dashes: 0 },
             b'/' => self.state = TokenizerState::EndTagOpen,
@@ -675,17 +650,14 @@ impl Tokenizer {
             }
             _ if self.template_depth == 0 && !self.ignore_text => {
                 self.state = TokenizerState::Data;
-                return self.dispatch(
-                    TokenEvent::Text {
-                        at: self.markup_start,
-                    },
-                    on_event,
-                );
+                return Some(TokenEvent::Text {
+                    at: self.markup_start,
+                });
             }
             b'<' => self.open_markup(offset),
             _ => self.state = TokenizerState::Data,
         }
-        return false;
+        return None;
     }
 
     #[inline]
@@ -705,97 +677,77 @@ impl Tokenizer {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn step_tag(
         &mut self,
         closing: bool,
         position: TagPosition,
         byte: u8,
         offset: usize,
-        on_event: &mut dyn FnMut(&Self, TokenEvent) -> ScanControl,
-    ) -> bool {
+    ) -> Option<TokenEvent> {
         if tag_closes_on(position, byte) {
-            return match closing {
-                true => self.finish_closing_tag(offset, on_event),
-                false => self.finish_start_tag(position, offset, on_event),
-            };
+            if closing {
+                return Some(self.finish_closing_tag(offset));
+            }
+            if self.mode == TokenizerMode::HeadScan && !self.name_checked {
+                return Some(self.emit_start_tag_name());
+            }
+            return Some(self.finish_start_tag(position, offset));
         }
 
         let next = step_tag_position(position, byte);
         if position == TagPosition::TagName && next == TagPosition::TagName {
             self.name.push(byte);
         }
-        if self.mode == TokenizerMode::HeadScan && !closing {
-            if position == TagPosition::TagName
-                && !self.name_checked
-                && (next != position || self.name.overflow)
-                && self.emit_start_tag_name(on_event).is_none()
-            {
-                return true;
-            }
-            if self.name_is(b"html") && self.template_depth == 0 {
-                self.read_html_attribute(position, next, byte);
-            }
-        }
         self.state = TokenizerState::Tag {
             closing,
             position: next,
         };
-        return false;
+        if self.mode == TokenizerMode::HeadScan && !closing {
+            if self.name_is(b"html") && self.template_depth == 0 {
+                self.read_html_attribute(position, next, byte);
+            }
+            if position == TagPosition::TagName
+                && !self.name_checked
+                && (next != position || self.name.overflow)
+            {
+                return Some(self.emit_start_tag_name());
+            }
+        }
+        return None;
     }
 
     #[inline]
-    fn emit_start_tag_name(
-        &mut self,
-        on_event: &mut dyn FnMut(&Self, TokenEvent) -> ScanControl,
-    ) -> Option<TagClass> {
+    fn emit_start_tag_name(&mut self) -> TokenEvent {
         self.name_checked = true;
         let tag = self.tag_class();
         self.cached_tag_class = tag;
-        let stop = self.dispatch(
-            TokenEvent::StartTagName {
-                start: self.markup_start,
-                tag,
-            },
-            on_event,
-        );
-        return (!stop).then_some(tag);
+        return TokenEvent::StartTagName {
+            start: self.markup_start,
+            tag,
+        };
     }
 
     #[inline]
-    fn finish_closing_tag(
-        &mut self,
-        offset: usize,
-        on_event: &mut dyn FnMut(&Self, TokenEvent) -> ScanControl,
-    ) -> bool {
+    fn finish_closing_tag(&mut self, offset: usize) -> TokenEvent {
+        self.state = TokenizerState::Data;
         if self.closing_raw_text {
             self.closing_raw_text = false;
-            self.state = TokenizerState::Data;
-            return self.dispatch(TokenEvent::RawTextEnd { end: offset + 1 }, on_event);
+            return TokenEvent::RawTextEnd { end: offset + 1 };
         }
         let tag = self.tag_class();
         if tag == TagClass::Template {
             self.template_depth = next_template_depth(self.template_depth, false);
         }
-        let stop = self.dispatch(
-            TokenEvent::EndTag {
-                start: self.markup_start,
-                end: offset + 1,
-                tag,
-            },
-            on_event,
-        );
-        self.state = TokenizerState::Data;
-        return stop;
+        return TokenEvent::EndTag {
+            start: self.markup_start,
+            end: offset + 1,
+            tag,
+        };
     }
 
     #[inline]
-    fn finish_start_tag(
-        &mut self,
-        position: TagPosition,
-        offset: usize,
-        on_event: &mut dyn FnMut(&Self, TokenEvent) -> ScanControl,
-    ) -> bool {
+    fn finish_start_tag(&mut self, position: TagPosition, offset: usize) -> TokenEvent {
         if self.mode == TokenizerMode::HeadScan
             && position == TagPosition::AttributeName
             && self.name_is(b"html")
@@ -804,12 +756,6 @@ impl Tokenizer {
         }
         let tag = match self.name_checked {
             true => self.cached_tag_class,
-            false if self.mode == TokenizerMode::HeadScan => {
-                match self.emit_start_tag_name(on_event) {
-                    Some(tag) => tag,
-                    None => return true,
-                }
-            }
             false => self.tag_class(),
         };
         let is_raw_text =
@@ -823,12 +769,9 @@ impl Tokenizer {
             is_title: tag == TagClass::HeadAllowed && self.name_is(b"title"),
             is_raw_text,
         };
-        if self.dispatch(event, on_event) {
-            return true;
-        }
         if self.mode == TokenizerMode::Prescan {
             self.state = TokenizerState::Data;
-            return false;
+            return event;
         }
         self.state = match tag {
             TagClass::Template => {
@@ -844,17 +787,11 @@ impl Tokenizer {
             }
             _ => TokenizerState::Data,
         };
-        return false;
+        return event;
     }
 
     #[inline]
-    fn step_markup_decl_open(
-        &mut self,
-        dashes: u8,
-        byte: u8,
-        offset: usize,
-        on_event: &mut dyn FnMut(&Self, TokenEvent) -> ScanControl,
-    ) -> bool {
+    fn step_markup_decl_open(&mut self, dashes: u8, byte: u8, offset: usize) -> Option<TokenEvent> {
         match step_markup_decl_open(dashes, byte) {
             MarkupDeclAction::SawOneDash => {
                 self.state = TokenizerState::MarkupDeclarationOpen { dashes: 1 };
@@ -863,12 +800,12 @@ impl Tokenizer {
                 self.state = TokenizerState::Comment(CommentState::OpenDash2);
             }
             MarkupDeclAction::CloseEmpty => {
-                return self.emit_free_markup_end(offset, false, false, on_event);
+                return Some(self.emit_free_markup_end(offset, false, false));
             }
             MarkupDeclAction::EnterDeclaration => {
                 self.declaration_open = true;
                 if self.mode == TokenizerMode::HeadScan {
-                    self.declaration.extend_truncated(&[byte]);
+                    self.declaration.push_truncated(byte);
                 }
                 self.cdata_matched = match self.mode != TokenizerMode::HeadScan {
                     true => step_cdata_prefix(0, byte),
@@ -881,7 +818,7 @@ impl Tokenizer {
                 self.state = TokenizerState::BogusComment;
             }
         }
-        return false;
+        return None;
     }
 
     #[inline]
@@ -890,49 +827,40 @@ impl Tokenizer {
         comment_state: CommentState,
         byte: u8,
         offset: usize,
-        on_event: &mut dyn FnMut(&Self, TokenEvent) -> ScanControl,
-    ) -> bool {
+    ) -> Option<TokenEvent> {
         if comment_closes_on(comment_state, byte) {
-            return self.emit_free_markup_end(offset, false, false, on_event);
+            return Some(self.emit_free_markup_end(offset, false, false));
         }
         self.state = TokenizerState::Comment(step_comment(comment_state, byte));
-        return false;
+        return None;
     }
 
     #[inline]
-    fn step_bogus_comment(
-        &mut self,
-        byte: u8,
-        offset: usize,
-        on_event: &mut dyn FnMut(&Self, TokenEvent) -> ScanControl,
-    ) -> bool {
+    fn step_bogus_comment(&mut self, byte: u8, offset: usize) -> Option<TokenEvent> {
         if byte == b'>' {
             let (is_doctype, is_html_doctype) = match self.mode == TokenizerMode::HeadScan {
                 true => (self.is_doctype(), self.is_html_doctype()),
                 false => (false, false),
             };
-            return self.emit_free_markup_end(offset, is_doctype, is_html_doctype, on_event);
+            return Some(self.emit_free_markup_end(offset, is_doctype, is_html_doctype));
         }
         if self.mode == TokenizerMode::HeadScan {
-            self.declaration.extend_truncated(&[byte]);
-            return false;
+            self.declaration.push_truncated(byte);
+            return None;
         }
         if self.cdata_matched < 7 {
             self.cdata_matched = step_cdata_prefix(self.cdata_matched, byte);
             if self.cdata_matched == 7 {
                 if self.mode == TokenizerMode::Prescan {
                     self.state = TokenizerState::Data;
-                    return false;
+                    return None;
                 }
-                return self.dispatch(
-                    TokenEvent::Cdata {
-                        start: self.markup_start,
-                    },
-                    on_event,
-                );
+                return Some(TokenEvent::Cdata {
+                    start: self.markup_start,
+                });
             }
         }
-        return false;
+        return None;
     }
 
     #[inline]
@@ -941,18 +869,14 @@ impl Tokenizer {
         offset: usize,
         is_doctype: bool,
         is_html_doctype: bool,
-        on_event: &mut dyn FnMut(&Self, TokenEvent) -> ScanControl,
-    ) -> bool {
+    ) -> TokenEvent {
         self.state = TokenizerState::Data;
-        return self.dispatch(
-            TokenEvent::FreeMarkupEnd {
-                start: self.markup_start,
-                end: offset + 1,
-                is_doctype,
-                is_html_doctype,
-            },
-            on_event,
-        );
+        return TokenEvent::FreeMarkupEnd {
+            start: self.markup_start,
+            end: offset + 1,
+            is_doctype,
+            is_html_doctype,
+        };
     }
 
     fn step_raw_text(
@@ -960,10 +884,19 @@ impl Tokenizer {
         script: ScriptState,
         byte: u8,
         offset: usize,
-        on_event: &mut dyn FnMut(&Self, TokenEvent) -> ScanControl,
-    ) -> bool {
-        self.push_recent(byte.to_ascii_lowercase());
+    ) -> Option<TokenEvent> {
         let is_script = self.name_is(b"script");
+        if self.recent_length == 0 {
+            if byte == b'<' || (byte == b'-' && is_script && script != ScriptState::Data) {
+                self.push_recent(byte);
+            }
+            return None;
+        }
+        if self.recent_length == 1 && !matches!(byte, b'<' | b'/' | b'!' | b'-' | b'S' | b's') {
+            self.recent_length = 0;
+            return None;
+        }
+        self.push_recent(byte.to_ascii_lowercase());
         let delimiter = is_tag_name_delimiter(byte);
 
         let sees_comment_open = is_script
@@ -994,7 +927,7 @@ impl Tokenizer {
             RawTextAction::StayDoubleEscaped => ScriptState::DoubleEscaped,
             RawTextAction::CloseImmediate => {
                 self.state = TokenizerState::Data;
-                return self.dispatch(TokenEvent::RawTextEnd { end: offset + 1 }, on_event);
+                return Some(TokenEvent::RawTextEnd { end: offset + 1 });
             }
             RawTextAction::EnterClosingTag => {
                 self.closing_raw_text = true;
@@ -1005,13 +938,20 @@ impl Tokenizer {
                         _ => TagPosition::BeforeAttributeName,
                     },
                 };
-                return false;
+                return None;
             }
         };
+        let watch_dash = is_script && next_script != ScriptState::Data;
+        if !self.recent[..self.recent_length]
+            .iter()
+            .any(|&past| return past == b'<' || (watch_dash && past == b'-'))
+        {
+            self.recent_length = 0;
+        }
         self.state = TokenizerState::RawText {
             script: next_script,
         };
-        return false;
+        return None;
     }
 
     #[inline]
@@ -1070,12 +1010,6 @@ impl Tokenizer {
             .is_none_or(|byte| return byte.is_ascii_whitespace());
     }
 
-    fn recent_holds_sequence_start(&self) -> bool {
-        return self.recent[..self.recent_length]
-            .iter()
-            .any(|&byte| return byte == b'<' || byte == b'-');
-    }
-
     fn push_recent(&mut self, byte: u8) {
         if self.recent_length == MAX_RECENT {
             self.recent.copy_within(1.., 0);
@@ -1100,58 +1034,20 @@ impl Tokenizer {
         }
         return true;
     }
+}
 
-    /// The offset from the start of the document of the first byte of `text`, read in `Data` from
-    /// `position` on, that is neither whitespace nor part of a leading UTF-8 BOM.
-    fn text_start(&mut self, text: &[u8], position: usize, markup_follows: bool) -> Option<usize> {
-        const BOM: &[u8] = b"\xEF\xBB\xBF";
-        let mut skipped = 0;
-        if self.mode == TokenizerMode::HeadScan
-            && position == self.mark_length
-            && position < BOM.len()
-        {
-            let mark = &BOM[position..];
-            let common = text.len().min(mark.len());
-            let broken =
-                text[..common] != mark[..common] || (common < mark.len() && markup_follows);
-            match broken {
-                true if position > 0 => return Some(0),
-                true => {}
-                false => {
-                    self.mark_length += common;
-                    skipped = common;
-                }
+impl Run {
+    #[inline]
+    fn attribute(position: TagPosition) -> Option<Self> {
+        return match position {
+            TagPosition::QuotedDouble => Some(Self::Until(b'"')),
+            TagPosition::QuotedSingle => Some(Self::Until(b'\'')),
+            TagPosition::AttributeName | TagPosition::UnquotedAttributeValue => {
+                Some(Self::Attribute)
             }
-        }
-        return text[skipped..]
-            .iter()
-            .position(|&byte| return !matches!(byte, b'\t' | b'\n' | b'\x0C' | b'\r' | b' '))
-            .map(|index| return position + skipped + index);
+            _ => None,
+        };
     }
-}
-
-enum SkipOutcome {
-    Advanced(usize),
-    TextAt { at: usize, advance: usize },
-}
-
-#[inline]
-fn is_tag_name_delimiter(byte: u8) -> bool {
-    return matches!(byte, b'\t' | b'\n' | b'\x0C' | b'\r' | b' ' | b'/' | b'>');
-}
-
-/// Whether `rest`, the bytes right after `<`, starts an open (`closing == false`) or close
-/// (`closing == true`) tag named `name` followed by a tag-name delimiter.
-#[inline]
-fn is_raw_tag_named(rest: &[u8], closing: bool, name: &[u8]) -> bool {
-    let start = match closing {
-        true if rest.first() == Some(&b'/') => 1,
-        true => return false,
-        false => 0,
-    };
-    return rest.len() > start + name.len()
-        && compare_case_insensitive(&rest[start..start + name.len()], name)
-        && is_tag_name_delimiter(rest[start + name.len()]);
 }
 
 /// Whether the character reference whose name follows the `&`, ended by a `;` when `terminated`,
@@ -1173,62 +1069,38 @@ pub(super) fn is_whitespace_reference(name: &[u8], terminated: bool) -> bool {
     return matches!(number, Some(0x09 | 0x0A | 0x0C | 0x0D | 0x20));
 }
 
-/// Bytes that may change [`TagPosition`] inside a tag name, attribute name, or unquoted attribute
-/// value: whitespace, `/`, `=`, quotes, and `>`.
-const TAG_DELIMITERS: [bool; 256] = {
-    let mut table = [false; 256];
-    let delimiters = *b"\t\n\x0C\r /='\">";
-    let mut i = 0;
-    while i < delimiters.len() {
-        table[delimiters[i] as usize] = true;
-        i += 1;
-    }
-    table
-};
-
-/// Advances through tag bytes in `rest`, updating `position` until either a closing `>` is
-/// reached (returning its index) or `rest` ends (returning `rest.len()`).
 #[inline]
-fn scan_tag_to_close(rest: &[u8], position: &mut TagPosition) -> usize {
-    let mut i = 0;
-    while i < rest.len() {
-        match *position {
-            TagPosition::QuotedDouble => {
-                let Some(rel) = memchr(b'"', &rest[i..]) else {
-                    return rest.len();
-                };
-                *position = TagPosition::BeforeAttributeName;
-                i += rel + 1;
-                continue;
-            }
-            TagPosition::QuotedSingle => {
-                let Some(rel) = memchr(b'\'', &rest[i..]) else {
-                    return rest.len();
-                };
-                *position = TagPosition::BeforeAttributeName;
-                i += rel + 1;
-                continue;
-            }
-            TagPosition::TagName
-            | TagPosition::AttributeName
-            | TagPosition::UnquotedAttributeValue => {
-                while i < rest.len() && !TAG_DELIMITERS[usize::from(rest[i])] {
-                    i += 1;
-                }
-                if i >= rest.len() {
-                    return rest.len();
-                }
-            }
-            _ => {}
-        }
-        let byte = rest[i];
-        if tag_closes_on(*position, byte) {
-            return i;
-        }
-        *position = step_tag_position(*position, byte);
-        i += 1;
+fn scan_attribute_run(bytes: &[u8], position: &mut TagPosition) -> usize {
+    let count = Run::attribute(*position).map_or(0, |run| return run.prefix(bytes));
+    let Some(&byte) = bytes.get(count) else {
+        return count;
+    };
+    if tag_closes_on(*position, byte) {
+        return count;
     }
-    return rest.len();
+    *position = step_tag_position(*position, byte);
+    return count + 1;
+}
+
+#[inline]
+fn scan_attributes(bytes: &[u8], position: &mut TagPosition) -> usize {
+    let mut index = 0;
+    parser_loop!(
+        index < bytes.len(),
+        [index, *position],
+        index <= bytes.len() && *position != TagPosition::TagName,
+        index,
+        {
+            let count = scan_attribute_run(&bytes[index..], position);
+            if count == 0 {
+                break;
+            }
+            #[cfg(kani)]
+            assert!(count <= bytes.len() - index);
+            index += count;
+        }
+    );
+    return index;
 }
 
 /// Returns whether `content` holds a character encoding declaration according to the browser's
@@ -1237,26 +1109,30 @@ pub(in super::super) fn contains_encoding_declaration(content: &[u8]) -> bool {
     if !holds_meta_tag(content) {
         return false;
     }
-    let mut found = false;
     let mut tokenizer = Tokenizer::new(0, TokenizerMode::Prescan);
-    tokenizer.feed(content, &mut |_tok, event| {
-        if let TokenEvent::StartTagEnd {
-            start,
-            end,
-            tag: TagClass::Meta,
-            ..
-        } = event
+    let mut index = 0;
+    parser_loop!(
+        index < content.len(),
+        [index, tokenizer],
+        tokenizer.in_chunk(TokenizerMode::Prescan, 0, index, content.len()),
+        index,
         {
-            if has_encoding_attributes(&content[start..end]) {
-                found = true;
-                return ScanControl::Break;
+            let Some(token) = tokenizer.next_event(content, &mut index) else {
+                break;
+            };
+            if let TokenEvent::StartTagEnd {
+                start,
+                end,
+                tag: TagClass::Meta,
+                ..
+            } = token.event
+            {
+                if has_encoding_attributes(&content[start..end]) {
+                    return true;
+                }
             }
         }
-        return ScanControl::Continue;
-    });
-    if found {
-        return true;
-    }
+    );
     return matches!(
         tokenizer.state,
         TokenizerState::Tag {

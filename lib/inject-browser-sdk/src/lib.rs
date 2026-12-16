@@ -1,4 +1,5 @@
 #![no_std]
+#![cfg_attr(kani, feature(stmt_expr_attributes, proc_macro_hygiene))]
 #![allow(deprecated)] // allow internal usage of deprecated things
 
 extern crate alloc;

@@ -17,6 +17,27 @@
 //! - [`contains_encoding_declaration`]: runs [`tokenizer::Tokenizer`] in WHATWG encoding-prescan
 //!   mode to detect character encoding declarations within the 1024-byte prescan window.
 
+macro_rules! parser_loop {
+    ($guard:expr, [$($modified:expr),+], $invariant:expr, $progress:expr, $body:block) => {{
+        #[cfg(kani)]
+        let mut previous = None;
+        while {
+            #[cfg(kani)]
+            if $crate::injector::parser::proofs::inductive() {
+                assert!($invariant);
+                if let Some(before) = previous {
+                    assert!(before < $progress);
+                    kani::assume(false);
+                }
+                $($modified = kani::any();)+
+                kani::assume($invariant);
+                previous = Some($progress);
+            }
+            $guard
+        } $body
+    }};
+}
+
 mod head_scanner;
 mod head_walk;
 mod tokenizer;
@@ -25,6 +46,8 @@ mod tokenizer;
 mod head_scanner_tests;
 #[cfg(test)]
 mod head_walk_tests;
+#[cfg(kani)]
+mod proofs;
 
 pub(super) use head_scanner::{HeadPoint, HeadScanner};
 pub(super) use head_walk::{find_injection_point, Placement};

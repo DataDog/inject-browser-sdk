@@ -34,12 +34,23 @@ deploy_to_reliability_env:
     - when: never
 
 # Only iis-X.Y.Z tag pipelines sign. Never promote an unsigned package.
+# one-pipeline only automates prod on vX.Y.Z tags; do the same for iis-X.Y.Z.
+# Tag pipelines run as codesync, which skips the DD Pack check: the release
+# tag alone promotes to prod.
+.iis_release_auto:
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^iis-[0-9]+\.[0-9]+\.[0-9]+$/
+    - when: never
+
 .iis_release_promote:
   rules:
     - if: $CI_COMMIT_TAG =~ /^iis-[0-9]+\.[0-9]+\.[0-9]+$/
       when: manual
       allow_failure: true
     - when: never
+
+check-release-pack-membership:
+  rules: !reference [.iis_release_auto, rules]
 
 promote-oci-to-staging:
   rules: !reference [.iis_release_promote, rules]
@@ -48,4 +59,4 @@ promote-oci-to-prod-beta:
   rules: !reference [.iis_release_promote, rules]
 
 promote-oci-to-prod:
-  rules: !reference [.iis_release_promote, rules]
+  rules: !reference [.iis_release_auto, rules]

@@ -6,9 +6,11 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::ffi::CStr;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "stable_config"))]
 use libdd_library_config::ConfigRead;
+#[cfg(feature = "stable_config")]
 use libdd_library_config::LibraryConfig;
 
 use crate::configuration::{parse_bool, Configuration, ConfigurationOverlay};
@@ -29,20 +31,70 @@ pub struct StableConfigSnippet {
     pub remote_configuration_id: Option<String>,
 }
 
+// Keep one UTF-8 buffer per value. Rust borrows the original text, and C
+// borrows the same storage including its terminator for the handle's lifetime.
+struct Entry {
+    name: String,
+    value_with_nul: String,
+}
+
+impl Entry {
+    #[cfg(feature = "stable_config")]
+    fn new(config: LibraryConfig) -> Self {
+        let mut value = config.value;
+        value.reserve_exact(1);
+        value.push('\0');
+        return Self {
+            name: config.name,
+            value_with_nul: value,
+        };
+    }
+
+    fn value(&self) -> &str {
+        return &self.value_with_nul[..self.value_with_nul.len() - 1];
+    }
+}
+
 /// Entries read once from the `application_monitoring.yaml` files, reusable across overlays.
 pub struct StableConfig {
-    configs: Vec<LibraryConfig>,
+    configs: Vec<Entry>,
     logs: Vec<String>,
     empty_file_present: bool,
 }
 
 impl StableConfig {
-    fn lookup(&self, key: &str) -> Option<&str> {
+    /// No stable configuration: snippets are built from the overlay alone.
+    pub fn empty() -> Self {
+        return StableConfig {
+            configs: Vec::new(),
+            logs: Vec::new(),
+            empty_file_present: false,
+        };
+    }
+
+    fn entry(&self, key: &str) -> Option<&Entry> {
+        return self.configs.iter().find(|entry| return entry.name == key);
+    }
+
+    /// The effective value of a stable-configuration key for this process.
+    pub fn get(&self, key: &str) -> Option<&str> {
+        return self.entry(key).map(Entry::value);
+    }
+
+    /// Borrow the effective value as a C string. Values containing NUL bytes
+    /// remain available through [`Self::get`] but cannot be represented here.
+    pub fn get_cstr(&self, key: &str) -> Option<&CStr> {
+        let entry = self.entry(key)?;
+        return CStr::from_bytes_with_nul(entry.value_with_nul.as_bytes()).ok();
+    }
+
+    /// Resolved key-value pairs after applying source precedence. Iteration order
+    /// is unspecified.
+    pub fn entries(&self) -> impl Iterator<Item = (&str, &str)> {
         return self
             .configs
             .iter()
-            .find(|config| return config.name == key)
-            .map(|config| return config.value.as_str());
+            .map(|entry| return (entry.name.as_str(), entry.value()));
     }
 
     fn disabled_snippet(
@@ -53,14 +105,12 @@ impl StableConfig {
         let application_id = overlay
             .and_then(|value| return value.rum.application_id.clone())
             .or_else(|| {
-                return self.lookup("DD_RUM_APPLICATION_ID").map(String::from);
+                return self.get("DD_RUM_APPLICATION_ID").map(String::from);
             });
         let remote_configuration_id = overlay
             .and_then(|value| return value.rum.remote_configuration_id.clone())
             .or_else(|| {
-                return self
-                    .lookup("DD_RUM_REMOTE_CONFIGURATION_ID")
-                    .map(String::from);
+                return self.get("DD_RUM_REMOTE_CONFIGURATION_ID").map(String::from);
             });
         return StableConfigSnippet {
             bytes: Vec::new(),
@@ -79,7 +129,7 @@ impl StableConfig {
     }
 
     /// Build a snippet from this configuration, with an optional overlay merged
-    /// on top of it via [`Configuration::overlay`]. Does no I/O.
+    /// over the defaults before parsing them. Does no I/O.
     ///
     /// Returns [`Error::StableConfigAbsent`] when there is nothing to build
     /// from: no entries matched and no overlay was supplied.
@@ -101,7 +151,7 @@ impl StableConfig {
         let enabled = match overlay.as_ref().and_then(|value| return value.enabled) {
             Some(enabled) => Some(enabled),
             None => self
-                .lookup("DD_RUM_ENABLED")
+                .get("DD_RUM_ENABLED")
                 .map(|raw| return parse_bool(raw, "DD_RUM_ENABLED"))
                 .transpose()?,
         };
@@ -109,11 +159,10 @@ impl StableConfig {
             return Ok(self.disabled_snippet(overlay.as_ref(), enabled));
         }
 
-        let mut config = Configuration::from_lookup(|key| return self.lookup(key))?;
-
-        if let Some(o) = overlay {
-            config.overlay(o);
-        }
+        let config = Configuration::from_lookup_with_overlay(
+            |key| return self.get(key),
+            overlay.unwrap_or_default(),
+        )?;
 
         return Ok(StableConfigSnippet {
             bytes: generate_snippet(&config)?,
@@ -134,6 +183,7 @@ fn empty_config_message(logs: &[String]) -> String {
     return alloc::format!("{base}\n{}", logs.join("\n"));
 }
 
+#[cfg(feature = "stable_config")]
 fn stable_config_from_read(read: crate::platform::StableConfigRead) -> Result<StableConfig, Error> {
     // The configurator can turn a source failure such as TooLarge into Ok, keeping
     // the entries of a lower-priority source. Reject that partial result: the source
@@ -142,18 +192,50 @@ fn stable_config_from_read(read: crate::platform::StableConfigRead) -> Result<St
         return Err(Error::StableConfig(empty_config_message(&read.logs)));
     }
     return Ok(StableConfig {
-        configs: read.configs,
+        configs: read.configs.into_iter().map(Entry::new).collect(),
         logs: read.logs,
         empty_file_present: read.empty_file_present,
     });
 }
 
 /// Read and parse the local and fleet-managed stable configuration once.
-/// Missing files return an empty [`StableConfig`].
+/// Missing files or a build without the `stable_config` feature return an
+/// empty [`StableConfig`].
 pub fn read_stable_config(language: &str, debug_logs: bool) -> Result<StableConfig, Error> {
-    let read =
-        crate::platform::read_stable_configs(language, debug_logs).map_err(Error::StableConfig)?;
+    return read_stable_config_with_paths(language, debug_logs, None, None);
+}
+
+/// The standard reader with optional explicit local and fleet paths. `None`
+/// retains libdd-library-config's platform path for that source.
+/// Without the `stable_config` feature all paths are ignored and no I/O occurs.
+#[cfg(feature = "stable_config")]
+pub fn read_stable_config_with_paths(
+    language: &str,
+    debug_logs: bool,
+    local_path: Option<&str>,
+    fleet_path: Option<&str>,
+) -> Result<StableConfig, Error> {
+    let read = crate::platform::read_stable_configs_with_reader_at_paths(
+        &crate::platform::PlatformConfigRead,
+        language,
+        debug_logs,
+        local_path,
+        fleet_path,
+    )
+    .map_err(Error::StableConfig)?;
     return stable_config_from_read(read);
+}
+
+/// Return empty defaults without accessing either file when the
+/// `stable_config` feature is disabled.
+#[cfg(not(feature = "stable_config"))]
+pub fn read_stable_config_with_paths(
+    _language: &str,
+    _debug_logs: bool,
+    _local_path: Option<&str>,
+    _fleet_path: Option<&str>,
+) -> Result<StableConfig, Error> {
+    return Ok(StableConfig::empty());
 }
 
 /// Build a snippet from Datadog stable configuration files, with an optional overlay.
@@ -172,7 +254,7 @@ pub fn snippet_from_stable_config(
 /// Variant of [`snippet_from_stable_config`] that accepts a caller-supplied
 /// reader. Intended for tests that need to exercise populated YAML input
 /// without touching the real filesystem.
-#[cfg(test)]
+#[cfg(all(test, feature = "stable_config"))]
 pub(crate) fn snippet_from_stable_config_with_reader<R: ConfigRead>(
     reader: &R,
     language: &str,
@@ -184,7 +266,7 @@ pub(crate) fn snippet_from_stable_config_with_reader<R: ConfigRead>(
     return stable_config_from_read(read)?.build_snippet(overlay);
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "stable_config"))]
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
@@ -249,6 +331,50 @@ mod tests {
         assert_eq!(init["site"], Value::from("us3.datadoghq.com"));
         assert_eq!(init["applicationId"], Value::from("app-populated"));
         assert_eq!(init["clientToken"], Value::from("tok-populated"));
+    }
+
+    #[test]
+    fn explicit_overlay_skips_malformed_lower_priority_stable_values() {
+        use crate::configuration::RumConfiguration;
+
+        const STABLE: &[u8] = br#"apm_configuration_default:
+  DD_RUM_MAJOR_VERSION: invalid
+  DD_RUM_APPLICATION_ID: stable-app
+  DD_RUM_CLIENT_TOKEN: stable-token
+  DD_RUM_SESSION_SAMPLE_RATE: invalid
+  DD_RUM_TRACK_USER_INTERACTION: invalid
+  DD_RUM_TRACK_USER_INTERACTIONS: invalid
+"#;
+        let read = crate::platform::read_stable_configs_with_reader(
+            &ContentReader(Some(STABLE)),
+            "browser-sdk",
+            false,
+        )
+        .expect("stable config should parse");
+        let config = stable_config_from_read(read).expect("stable config should be usable");
+        let overlay = ConfigurationOverlay {
+            major_version: Some(5),
+            rum: RumConfiguration {
+                session_sample_rate: Some(10.0),
+                track_user_interactions: Some(false),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let snippet = config
+            .build_snippet(Some(overlay))
+            .expect("explicit values must override malformed stable values");
+        let text = core::str::from_utf8(&snippet.bytes).unwrap();
+        assert!(text.contains("/v5/datadog-rum.js"));
+        let init = extract_init_json(&snippet.bytes);
+        assert_eq!(init["sessionSampleRate"], Value::from(10.0));
+        assert_eq!(init["trackUserInteractions"], false);
+        // The same handle still reports the invalid defaults without an override.
+        assert!(matches!(
+            config.build_snippet(None),
+            Err(Error::StableConfig(_))
+        ));
     }
 
     /// Reader whose files always exceed the configurator's size gate, which reclassifies
@@ -444,6 +570,30 @@ mod tests {
     }
 
     #[test]
+    fn rust_and_c_views_share_storage_without_truncating_values() {
+        let read = crate::platform::read_stable_configs_with_reader(
+            &ContentReader(Some(
+                br#"apm_configuration_default:
+  DD_RUM_SERVICE: "web"
+  DD_RUM_ENVIRONMENT: "test\0suffix"
+  DD_RUM_VERSION: ""
+"#,
+            )),
+            "browser-sdk",
+            false,
+        )
+        .unwrap();
+        let config = stable_config_from_read(read).unwrap();
+        let service = config.get("DD_RUM_SERVICE").unwrap();
+        let c_service = config.get_cstr("DD_RUM_SERVICE").unwrap();
+        assert_eq!(service, "web");
+        assert_eq!(service.as_ptr(), c_service.to_bytes().as_ptr());
+        assert_eq!(config.get("DD_RUM_ENVIRONMENT"), Some("test\0suffix"));
+        assert!(config.get_cstr("DD_RUM_ENVIRONMENT").is_none());
+        assert_eq!(config.get_cstr("DD_RUM_VERSION"), Some(c""));
+    }
+
+    #[test]
     fn one_read_serves_many_snippets() {
         let reader = CountingReader {
             reads: core::cell::Cell::new(0),
@@ -453,11 +603,7 @@ mod tests {
         let after_read = reader.reads.get();
         assert!(after_read > 0, "the files should have been read once");
 
-        let config = StableConfig {
-            configs: read.configs,
-            logs: read.logs,
-            empty_file_present: read.empty_file_present,
-        };
+        let config = stable_config_from_read(read).unwrap();
 
         for _ in 0..5 {
             config

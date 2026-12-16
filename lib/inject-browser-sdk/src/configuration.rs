@@ -28,7 +28,7 @@ pub struct Configuration {
 /// into it on deserialization and flattened back into the generated
 /// `DD_RUM.init({...})` JSON on serialization, so new Browser SDK init
 /// options pass through without a code change here.
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(test, derive(Debug, PartialEq))]
 #[allow(missing_docs)]
@@ -83,7 +83,7 @@ pub struct RumConfiguration {
 ///   overlay. This is the forward-compat path for new Browser SDK init
 ///   options; the trade-off is that typos inside `rum` are silently passed
 ///   through rather than rejected.
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
 #[allow(missing_docs)]
@@ -92,6 +92,107 @@ pub struct ConfigurationOverlay {
     pub enabled: Option<bool>,
     #[serde(default)]
     pub rum: RumConfiguration,
+}
+
+impl ConfigurationOverlay {
+    fn field(&mut self, name: &str) -> Option<Field<'_>> {
+        if name == "enabled" {
+            return Some(Field::Boolean(&mut self.enabled));
+        }
+        let (_, _, field) = DD_FIELDS
+            .iter()
+            .find(|(_, option, _)| return *option == name)?;
+        return Some(field(self));
+    }
+
+    // Additional SDK options pass through to DD_RUM.init with their original type.
+    fn set_extra(&mut self, name: &str, value: Value) -> bool {
+        if matches!(name, "" | "rum" | "allowedTracingUrls") {
+            return false;
+        }
+        self.rum.other.insert(name.into(), value);
+        return true;
+    }
+
+    /// Set a literal string. A type mismatch leaves the previous value intact.
+    pub fn set_string(&mut self, name: &str, value: &str) -> bool {
+        match self.field(name) {
+            Some(Field::Text(field)) => *field = Some(value.into()),
+            Some(_) => return false,
+            None => return self.set_extra(name, value.into()),
+        }
+        return true;
+    }
+
+    /// Set a boolean option, including the host switch `enabled`.
+    pub fn set_bool(&mut self, name: &str, value: bool) -> bool {
+        match self.field(name) {
+            Some(Field::Boolean(field)) => *field = Some(value),
+            Some(_) => return false,
+            None => return self.set_extra(name, value.into()),
+        }
+        return true;
+    }
+
+    /// Set a finite number. Version and sampling limits are checked at build time.
+    pub fn set_number(&mut self, name: &str, value: f64) -> bool {
+        if !value.is_finite() {
+            return false;
+        }
+        match self.field(name) {
+            Some(Field::Version(field)) if f64::from(value as u32) == value => {
+                *field = Some(value as u32);
+            }
+            Some(Field::Rate(field)) => *field = Some(value),
+            Some(_) => return false,
+            None => return self.set_extra(name, value.into()),
+        }
+        return true;
+    }
+
+    /// Parse a configuration-file value using the same types as stable defaults.
+    /// Numeric and boolean options ignore surrounding whitespace. Strings,
+    /// including unknown options, are preserved. Invalid input leaves the overlay unchanged.
+    pub fn set_text(&mut self, name: &str, text: &str) -> bool {
+        if let Some(field) = self.field(name) {
+            let raw = match field {
+                Field::Text(_) => text,
+                _ => text.trim(),
+            };
+            return field.parse(name, raw).is_ok();
+        }
+        if name != "allowedTracingUrls" {
+            return self.set_extra(name, text.into());
+        }
+        let items: alloc::vec::Vec<_> = text
+            .split(',')
+            .map(str::trim)
+            .filter(|item| return !item.is_empty())
+            .map(Value::from)
+            .collect();
+        if items.is_empty() {
+            return false;
+        }
+        self.rum.other.insert(name.into(), Value::Array(items));
+        return true;
+    }
+
+    /// Append to a string list, creating it on the first successful call.
+    pub fn append_string(&mut self, name: &str, value: &str) -> bool {
+        if matches!(name, "" | "rum") || self.field(name).is_some() {
+            return false;
+        }
+        match self.rum.other.get_mut(name) {
+            Some(Value::Array(items)) => items.push(value.into()),
+            Some(_) => return false,
+            None => {
+                self.rum
+                    .other
+                    .insert(name.into(), Value::Array(alloc::vec![value.into()]));
+            }
+        }
+        return true;
+    }
 }
 
 fn overlay_field<T>(dst: &mut Option<T>, src: Option<T>) {
@@ -233,72 +334,93 @@ pub fn parse_configuration_overlay(json: &[u8]) -> Result<ConfigurationOverlay, 
     return serde_json::from_slice(json).map_err(|e| return Error::Json(format!("{e}")));
 }
 
-type Setter = fn(&mut Configuration, &str) -> Result<(), Error>;
+// Native options and stable defaults share one mapping to the typed fields.
+enum Field<'a> {
+    Text(&'a mut Option<String>),
+    Boolean(&'a mut Option<bool>),
+    Rate(&'a mut Option<f64>),
+    Version(&'a mut Option<u32>),
+}
 
-const DD_FIELDS: &[(&str, Setter)] = &[
-    ("DD_RUM_APPLICATION_ID", |c, r| {
-        c.rum.application_id = Some(r.into());
+impl Field<'_> {
+    fn is_set(&self) -> bool {
+        return match self {
+            Self::Text(field) => field.is_some(),
+            Self::Boolean(field) => field.is_some(),
+            Self::Rate(field) => field.is_some(),
+            Self::Version(field) => field.is_some(),
+        };
+    }
+
+    fn parse(self, key: &str, raw: &str) -> Result<(), Error> {
+        match self {
+            Self::Text(field) => *field = Some(raw.into()),
+            Self::Boolean(field) => *field = Some(parse_bool(raw, key)?),
+            Self::Rate(field) => *field = Some(parse_f64(raw, key)?),
+            Self::Version(field) => *field = Some(parse_u32(raw, key)?),
+        }
         return Ok(());
-    }),
-    ("DD_RUM_CLIENT_TOKEN", |c, r| {
-        c.rum.client_token = Some(r.into());
-        return Ok(());
-    }),
-    ("DD_RUM_SITE", |c, r| {
-        c.rum.site = Some(r.into());
-        return Ok(());
-    }),
-    ("DD_RUM_SERVICE", |c, r| {
-        c.rum.service = Some(r.into());
-        return Ok(());
-    }),
-    ("DD_RUM_ENVIRONMENT", |c, r| {
-        c.rum.env = Some(r.into());
-        return Ok(());
-    }),
-    ("DD_RUM_VERSION", |c, r| {
-        c.rum.version = Some(r.into());
-        return Ok(());
-    }),
-    // Deprecated alias of DD_RUM_TRACK_USER_INTERACTION. Must stay before it,
-    // so the documented name wins when both are set.
-    ("DD_RUM_TRACK_USER_INTERACTIONS", |c, r| {
-        c.rum.track_user_interactions = Some(parse_bool(r, "DD_RUM_TRACK_USER_INTERACTIONS")?);
-        return Ok(());
-    }),
-    ("DD_RUM_TRACK_USER_INTERACTION", |c, r| {
-        c.rum.track_user_interactions = Some(parse_bool(r, "DD_RUM_TRACK_USER_INTERACTION")?);
-        return Ok(());
-    }),
-    ("DD_RUM_TRACK_RESOURCES", |c, r| {
-        c.rum.track_resources = Some(parse_bool(r, "DD_RUM_TRACK_RESOURCES")?);
-        return Ok(());
-    }),
-    ("DD_RUM_TRACK_LONG_TASKS", |c, r| {
-        c.rum.track_long_tasks = Some(parse_bool(r, "DD_RUM_TRACK_LONG_TASKS")?);
-        return Ok(());
-    }),
-    ("DD_RUM_DEFAULT_PRIVACY_LEVEL", |c, r| {
-        c.rum.default_privacy_level = Some(r.into());
-        return Ok(());
-    }),
-    ("DD_RUM_SESSION_SAMPLE_RATE", |c, r| {
-        c.rum.session_sample_rate = Some(parse_f64(r, "DD_RUM_SESSION_SAMPLE_RATE")?);
-        return Ok(());
-    }),
-    ("DD_RUM_SESSION_REPLAY_SAMPLE_RATE", |c, r| {
-        c.rum.session_replay_sample_rate = Some(parse_f64(r, "DD_RUM_SESSION_REPLAY_SAMPLE_RATE")?);
-        return Ok(());
-    }),
-    ("DD_RUM_MAJOR_VERSION", |c, r| {
-        c.major_version = parse_u32(r, "DD_RUM_MAJOR_VERSION")?;
-        return Ok(());
-    }),
-    ("DD_RUM_REMOTE_CONFIGURATION_ID", |c, r| {
-        c.rum.remote_configuration_id = Some(r.into());
-        return Ok(());
-    }),
-];
+    }
+}
+
+type FieldAccessor = fn(&mut ConfigurationOverlay) -> Field<'_>;
+
+// Stable key, SDK option name, and destination. Earlier keys have priority.
+const DD_FIELDS: &[(&str, &str, FieldAccessor)] = {
+    use Field::*;
+    &[
+        ("DD_RUM_APPLICATION_ID", "applicationId", |c| {
+            return Text(&mut c.rum.application_id);
+        }),
+        ("DD_RUM_CLIENT_TOKEN", "clientToken", |c| {
+            return Text(&mut c.rum.client_token);
+        }),
+        ("DD_RUM_SITE", "site", |c| return Text(&mut c.rum.site)),
+        ("DD_RUM_SERVICE", "service", |c| {
+            return Text(&mut c.rum.service);
+        }),
+        ("DD_RUM_ENVIRONMENT", "env", |c| return Text(&mut c.rum.env)),
+        ("DD_RUM_VERSION", "version", |c| {
+            return Text(&mut c.rum.version);
+        }),
+        (
+            "DD_RUM_TRACK_USER_INTERACTION",
+            "trackUserInteractions",
+            |c| return Boolean(&mut c.rum.track_user_interactions),
+        ),
+        // Deprecated alias for DD_RUM_TRACK_USER_INTERACTION.
+        (
+            "DD_RUM_TRACK_USER_INTERACTIONS",
+            "trackUserInteractions",
+            |c| return Boolean(&mut c.rum.track_user_interactions),
+        ),
+        ("DD_RUM_TRACK_RESOURCES", "trackResources", |c| {
+            return Boolean(&mut c.rum.track_resources);
+        }),
+        ("DD_RUM_TRACK_LONG_TASKS", "trackLongTasks", |c| {
+            return Boolean(&mut c.rum.track_long_tasks);
+        }),
+        ("DD_RUM_DEFAULT_PRIVACY_LEVEL", "defaultPrivacyLevel", |c| {
+            return Text(&mut c.rum.default_privacy_level);
+        }),
+        ("DD_RUM_SESSION_SAMPLE_RATE", "sessionSampleRate", |c| {
+            return Rate(&mut c.rum.session_sample_rate);
+        }),
+        (
+            "DD_RUM_SESSION_REPLAY_SAMPLE_RATE",
+            "sessionReplaySampleRate",
+            |c| return Rate(&mut c.rum.session_replay_sample_rate),
+        ),
+        ("DD_RUM_MAJOR_VERSION", "majorVersion", |c| {
+            return Version(&mut c.major_version);
+        }),
+        (
+            "DD_RUM_REMOTE_CONFIGURATION_ID",
+            "remoteConfigurationId",
+            |c| return Text(&mut c.rum.remote_configuration_id),
+        ),
+    ]
+};
 
 /// Whether a stable-configuration key is consumed by the RUM configuration
 /// path. `DD_RUM_ENABLED` is resolved by the stable-configuration reader
@@ -308,7 +430,7 @@ pub(crate) fn is_rum_configuration_key(name: &str) -> bool {
     return name == "DD_RUM_ENABLED"
         || DD_FIELDS
             .iter()
-            .any(|(field_name, _)| return *field_name == name);
+            .any(|(field_name, _, _)| return *field_name == name);
 }
 
 impl Configuration {
@@ -318,16 +440,26 @@ impl Configuration {
     /// unknown keys are ignored and Datadog-wide keys (e.g. `DD_SITE`) are
     /// not read.
     pub fn from_lookup<'a>(lookup: impl Fn(&str) -> Option<&'a str>) -> Result<Self, Error> {
-        let mut cfg = Configuration {
-            major_version: DEFAULT_MAJOR_VERSION,
-            rum: RumConfiguration::default(),
-        };
-        for &(name, setter) in DD_FIELDS {
+        return Self::from_lookup_with_overlay(lookup, ConfigurationOverlay::default());
+    }
+
+    pub(crate) fn from_lookup_with_overlay<'a>(
+        lookup: impl Fn(&str) -> Option<&'a str>,
+        mut overlay: ConfigurationOverlay,
+    ) -> Result<Self, Error> {
+        for &(name, _, field) in DD_FIELDS {
+            let field = field(&mut overlay);
+            if field.is_set() {
+                continue;
+            }
             if let Some(raw) = lookup(name) {
-                setter(&mut cfg, raw)?;
+                field.parse(name, raw)?;
             }
         }
-        return Ok(cfg);
+        return Ok(Self {
+            major_version: overlay.major_version.unwrap_or(DEFAULT_MAJOR_VERSION),
+            rum: overlay.rum,
+        });
     }
 
     /// Overlay another [`Configuration`] on top of this one.
@@ -596,6 +728,36 @@ mod test {
         ]);
         let config = Configuration::from_lookup(lookup_from_map(&both)).unwrap();
         assert_eq!(config.rum.track_user_interactions, Some(false));
+    }
+
+    #[test]
+    fn documented_key_takes_priority_over_a_malformed_alias() {
+        let config = Configuration::from_lookup(|key| {
+            return match key {
+                "DD_RUM_TRACK_USER_INTERACTION" => Some("true"),
+                "DD_RUM_TRACK_USER_INTERACTIONS" => Some("invalid"),
+                _ => None,
+            };
+        })
+        .unwrap();
+        assert_eq!(config.rum.track_user_interactions, Some(true));
+    }
+
+    #[test]
+    fn native_overlay_preserves_unknown_types_and_replaces_lists() {
+        let mut overlay = ConfigurationOverlay::default();
+        assert!(overlay.append_string("futureList", "a"));
+        assert!(overlay.append_string("futureList", "b"));
+        assert_eq!(
+            overlay.rum.other["futureList"],
+            serde_json::json!(["a", "b"])
+        );
+        assert!(overlay.set_bool("futureList", false));
+        assert!(!overlay.append_string("futureList", "c"));
+        assert_eq!(overlay.rum.other["futureList"], false);
+        assert!(!overlay.set_string("enabled", "true"));
+        assert!(!overlay.set_bool("rum", true));
+        assert!(!overlay.set_bool("", true));
     }
 
     #[test]

@@ -60,7 +60,10 @@ option(INJECT_BROWSER_SDK_CBINDGEN
        "Run cbindgen to generate the C/C++ header" ON)
 
 option(INJECT_BROWSER_SDK_NO_DEFAULT_FEATURES
-       "Pass NO_DEFAULT_FEATURES to corrosion_import_crate (builds in no_std mode)" ON)
+       "Build without the Rust standard library" ON)
+
+option(INJECT_BROWSER_SDK_STABLE_CONFIG
+       "Read Datadog stable configuration files" ON)
 
 # ---------------------------------------------------------------------------
 # Corrosion — only fetch if the consumer hasn't loaded it already
@@ -85,13 +88,16 @@ set(_inject_sdk_import_args
   CRATE_TYPES   ${INJECT_BROWSER_SDK_CRATE_TYPES}
 )
 
-if(INJECT_BROWSER_SDK_NO_DEFAULT_FEATURES)
-  list(APPEND _inject_sdk_import_args NO_DEFAULT_FEATURES)
-  # When defaults are disabled, the FFI crate's default `support_gov_domain`
-  # feature is dropped, which would reject `ddog-gov.{com,mil}` at validation
-  # time. Re-enable it explicitly so shipped artifacts keep accepting gov sites.
-  list(APPEND _inject_sdk_import_args FEATURES support_gov_domain)
+# Select std and stable configuration independently, keeping gov sites supported.
+set(_inject_sdk_features support_gov_domain)
+if(NOT INJECT_BROWSER_SDK_NO_DEFAULT_FEATURES)
+  list(APPEND _inject_sdk_features std)
 endif()
+if(INJECT_BROWSER_SDK_STABLE_CONFIG)
+  list(APPEND _inject_sdk_features stable_config)
+endif()
+list(APPEND _inject_sdk_import_args NO_DEFAULT_FEATURES FEATURES ${_inject_sdk_features})
+unset(_inject_sdk_features)
 
 corrosion_import_crate(${_inject_sdk_import_args})
 unset(_inject_sdk_import_args)

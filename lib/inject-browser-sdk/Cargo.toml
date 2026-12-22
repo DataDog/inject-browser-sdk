@@ -7,7 +7,7 @@ rust-version.workspace = true
 
 [features]
 default = ["stable_config"]
-stable_config = ["dep:libdd-library-config", "dep:rustix"]
+stable_config = ["dep:libdd-library-config", "dep:rustix", "dep:windows-sys"]
 std = ["serde/std", "serde_json/std"]
 support_gov_domain = []
 
@@ -25,10 +25,16 @@ serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 rustix = { version = "1.0", optional = true, default-features = false, features = ["fs", "stdio"] }
 libdd-library-config = { workspace = true, optional = true }
 
-# On Windows: libdd-library-config needs `std` because its StdConfigRead reader
-# uses std::fs.
+# The Windows stable-configuration reader calls Win32 directly to stay no_std.
 [target.'cfg(windows)'.dependencies]
-libdd-library-config = { workspace = true, optional = true, features = ["std"] }
+windows-sys = { version = "0.61", optional = true, features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Environment",
+  "Win32_System_IO",
+  "Win32_UI_Shell",
+] }
 
 [lints]
 workspace = true

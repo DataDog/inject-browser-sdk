@@ -2877,12 +2877,18 @@ class StableConfigFile {
   static bool exists() { return std::filesystem::exists(path()); }
 
   explicit StableConfigFile(const std::string& yaml) {
-    std::filesystem::create_directories(path().parent_path());
-    std::ofstream(path()) << yaml;
+    std::filesystem::create_directories(path_.parent_path());
+    std::ofstream(path_) << yaml;
   }
-  ~StableConfigFile() { std::filesystem::remove(path()); }
+  ~StableConfigFile() {
+    std::error_code error;
+    std::filesystem::remove(path_, error);
+  }
   StableConfigFile(const StableConfigFile&) = delete;
   StableConfigFile& operator=(const StableConfigFile&) = delete;
+
+ private:
+  const std::filesystem::path path_ = path();
 };
 
 constexpr const char* k_stable_credentials =
@@ -2998,11 +3004,52 @@ TEST(StableConfiguration, WebConfigAndStableConfigurationCombine) {
   }
 }
 
+TEST(StableConfiguration, NativeOptionsAndTagsSurviveFallbackToWebConfig) {
+  if (StableConfigFile::exists()) GTEST_SKIP() << "a stable configuration file already exists";
+  const StableConfigFile stable(stable_with("DD_RUM_SITE: unsupported"));
+  MockRumConfigElement rumConfig(true, {{L"applicationId", L"web-app"},
+                                        {L"clientToken", L"web-token"},
+                                        {L"remoteConfigurationId", L"web-remote"},
+                                        {L"majorVersion", L"5"},
+                                        {L"trackResources", L"TRUE"},
+                                        {L"sessionSampleRate", L"12.5"},
+                                        {L"sessionReplaySampleRate", L"30invalid"},
+                                        {L"allowedTracingUrls", L" https://a , , https://b "},
+                                        {L"futureOption", L"42"}});
+  rumConfig.SetVersion(6);
+  MockAdminManager adminManager(&rumConfig);
+  MockServer mockServer;
+  EXPECT_CALL(mockServer, GetAdminManager()).WillRepeatedly(Return(&adminManager));
+
+  const auto mod = registerModule(mockServer);
+  MockAppWithContext app;
+  MockAppStartProvider appStart(app);
+  ASSERT_EQ(mod.global->OnGlobalApplicationStart(&appStart), GL_NOTIFICATION_CONTINUE);
+
+  auto* ctx =
+      static_cast<ModuleContext*>(app.GetModuleContextContainer()->GetModuleContext(nullptr));
+  ASSERT_NE(ctx, nullptr);
+  EXPECT_EQ(ctx->application_id_tag, "application_id:web-app");
+  EXPECT_EQ(ctx->remote_config_tag, "remote_config_used:true");
+
+  const std::string page = servedPage(mod, app);
+  for (const auto* expected :
+       {"/v6/", R"("trackResources":true)", R"("sessionSampleRate":12.5)",
+        R"("allowedTracingUrls":["https://a","https://b"])", R"("futureOption":"42")"}) {
+    EXPECT_NE(page.find(expected), std::string::npos) << expected << " not in:\n" << page;
+  }
+  EXPECT_EQ(page.find("sessionReplaySampleRate"), std::string::npos);
+  EXPECT_EQ(page.find("stable-env"), std::string::npos);
+
+  mod.factory->Terminate();
+  mod.global->Terminate();
+}
+
 // The tags come from stable configuration when web.config does not set them.
 TEST(StableConfiguration, TagsFromStableConfiguration) {
   if (StableConfigFile::exists()) GTEST_SKIP() << "a stable configuration file already exists";
-  StableConfigFile stable(std::string(k_stable_credentials) +
-                          "  DD_RUM_REMOTE_CONFIGURATION_ID: stable-remote-config\n");
+  const StableConfigFile stable(std::string(k_stable_credentials) +
+                                "  DD_RUM_REMOTE_CONFIGURATION_ID: stable-remote-config\n");
 
   MockRumConfigElement rumConfig(true, {});
   rumConfig.SetVersion(0);
@@ -3050,6 +3097,10 @@ TEST(StableConfiguration, ConfigInvalidCounts) {
       {"invalid web.config with stable credentials", k_stable_credentials, invalid, 1, false},
       {"invalid web.config with stable opt-out", stable_with("DD_RUM_ENABLED: false"), invalid, 0,
        false},
+      {"SDK options cannot override a stable opt-out", stable_with("DD_RUM_ENABLED: false"),
+       {{L"enabled", L"true"}}, 0, false},
+      {"an explicit SDK option overrides an invalid stable default",
+       stable_with("DD_RUM_SESSION_SAMPLE_RATE: invalid"), {{L"sessionSampleRate", L"25"}}, 0, true},
       {"invalid stable value with valid web.config", stable_with("DD_RUM_MAJOR_VERSION: abc"),
        valid, 1, true},
       {"invalid stable opt-out with valid web.config", stable_with("DD_RUM_ENABLED: maybe"), valid,
@@ -3093,7 +3144,7 @@ TEST(StableConfiguration, ConfigInvalidCounts) {
 // A location without web.config values uses stable configuration.
 TEST(StableConfiguration, PerLocationContextUsesStableConfiguration) {
   if (StableConfigFile::exists()) GTEST_SKIP() << "a stable configuration file already exists";
-  StableConfigFile stable(k_stable_credentials);
+  const StableConfigFile stable(k_stable_credentials);
 
   MockRumConfigElement site;
   site.SetVersion(0);

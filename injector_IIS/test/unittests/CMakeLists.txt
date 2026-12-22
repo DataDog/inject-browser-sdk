@@ -4,6 +4,21 @@
 #
 # Copyright 2025-Present Datadog, Inc.
 
+# The telemetry spy parses JSON batches in the unit tests.
+FetchContent_Declare(
+  rapidjson
+  GIT_REPOSITORY https://github.com/Tencent/rapidjson.git
+  GIT_TAG        ab1842a2dae061284c0a62dca1cc6d5e7e37e346
+)
+
+FetchContent_GetProperties(rapidjson)
+if(NOT rapidjson_POPULATED)
+  FetchContent_Populate(rapidjson)
+endif()
+
+add_library(rapidjson INTERFACE)
+target_include_directories(rapidjson SYSTEM INTERFACE ${rapidjson_SOURCE_DIR}/include)
+
 add_executable(iis_injector_tests)
 
 target_include_directories(iis_injector_tests
@@ -38,6 +53,7 @@ endif()
 target_link_libraries(
   iis_injector_tests
   iis_injector::obj
+  rapidjson
   GTest::gmock
   GTest::gtest
   GTest::gtest_main

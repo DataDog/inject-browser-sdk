@@ -12,9 +12,12 @@ use super::super::fsm::{
 };
 use super::super::{DOCUMENT_CHARSET_SCAN_LIMIT, WALK_LIMIT};
 use super::tokenizer::{
-    contains_encoding_declaration, is_whitespace_reference, ScanControl, TokenEvent, Tokenizer,
-    TokenizerMode, TokenizerState,
+    contains_encoding_declaration, is_whitespace_reference, ScanControl, Token, TokenEvent,
+    Tokenizer, TokenizerMode, TokenizerState,
 };
+
+#[cfg(kani)]
+mod proofs;
 
 /// Where [`find_injection_point`] says the snippet goes within the buffered head window.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -61,11 +64,11 @@ impl<'a> HeadWalk<'a> {
     }
 
     #[inline]
-    fn handle_event(&mut self, tok: &Tokenizer, event: TokenEvent) -> ScanControl {
+    fn handle_event(&mut self, token: Token) -> ScanControl {
         if let Some(elem) = self.open_element {
-            return self.handle_open_element(tok, event, elem);
+            return self.handle_open_element(token, elem);
         }
-        return match event {
+        return match token.event {
             TokenEvent::Text { at } | TokenEvent::Cdata { start: at } => {
                 self.stop = Some(at);
                 ScanControl::Break
@@ -99,17 +102,16 @@ impl<'a> HeadWalk<'a> {
     #[inline]
     fn handle_open_element(
         &mut self,
-        tok: &Tokenizer,
-        event: TokenEvent,
+        token: Token,
         (elem_tag_start, elem_content_start): (usize, usize),
     ) -> ScanControl {
-        match event {
+        match token.event {
             TokenEvent::RawTextEnd { end }
             | TokenEvent::EndTag {
                 end,
                 tag: TagClass::Template,
                 ..
-            } if tok.template_depth == 0 => {
+            } if token.depth == 0 => {
                 if self.declares_within(elem_content_start, end) {
                     self.declared = true;
                     self.point = end;
@@ -236,9 +238,30 @@ pub(in super::super) fn find_injection_point(
 
     let mut walk = HeadWalk::new(window, head_end);
     let mut tokenizer = Tokenizer::new(head_end, TokenizerMode::HeadWalk);
-    tokenizer.feed(&window[head_end..], &mut |tok, event| {
-        return walk.handle_event(tok, event);
-    });
+    let chunk = &window[head_end..];
+    let mut index = 0;
+    parser_loop!(
+        index < chunk.len(),
+        [
+            index,
+            tokenizer,
+            walk.point,
+            walk.declared,
+            walk.leading,
+            walk.open_element,
+            walk.stop
+        ],
+        walk.walking(&tokenizer, head_end, index, chunk.len()),
+        index,
+        {
+            let Some(token) = tokenizer.next_event(chunk, &mut index) else {
+                break;
+            };
+            if walk.handle_event(token) == ScanControl::Break {
+                break;
+            }
+        }
+    );
 
     let Some(stop) = walk.resolve_stop(&tokenizer, more) else {
         return Placement::NeedMore;

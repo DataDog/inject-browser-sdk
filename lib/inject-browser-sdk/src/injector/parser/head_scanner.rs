@@ -11,7 +11,10 @@ use super::super::fsm::{
     can_inject_at_eof, decide_end_tag, decide_non_whitespace_text, decide_start_tag_end,
     decide_start_tag_name, Context, InjectionAction, Phase, Strategy, TagClass, TagPosition,
 };
-use super::tokenizer::{ScanControl, TokenEvent, Tokenizer, TokenizerMode, TokenizerState};
+use super::tokenizer::{ScanControl, Token, TokenEvent, Tokenizer, TokenizerMode, TokenizerState};
+
+#[cfg(kani)]
+mod proofs;
 
 /// Where the snippet goes, as found by [`HeadScanner::scan`].
 ///
@@ -27,6 +30,7 @@ use super::tokenizer::{ScanControl, TokenEvent, Tokenizer, TokenizerMode, Tokeni
 /// `<html>` or `<body>` start tag, `breaks` set, or gives up at foreign content (`<svg>`,
 /// `<math>`), which it does not follow, or at a `<frameset>`, where the snippet would be dropped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub(in super::super) struct HeadPoint {
     /// Offset of its `<` from the start of the document, across every chunk scanned: where the
     /// snippet goes when it goes before it. For a break on text, the offset of that text.
@@ -44,7 +48,15 @@ pub(in super::super) struct HeadPoint {
 /// End tags that close the head in `before head` / `in head` insertion modes.
 const CLOSES_HEAD: &[&[u8]] = &[b"head", b"body", b"html", b"br"];
 
+#[inline]
+fn record_first(slot: &mut Option<usize>, offset: usize) {
+    if slot.is_none() {
+        *slot = Some(offset);
+    }
+}
+
 /// Non-tokenizer head-tracking state updated on each [`TokenEvent`] during [`HeadScanner::scan`].
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 struct ScannerState {
     strategy: Strategy,
     phase: Phase,
@@ -85,20 +97,19 @@ impl ScannerState {
     }
 
     #[inline]
-    fn handle_event(&mut self, tok: &Tokenizer, event: TokenEvent) -> ScanControl {
-        let free = tok.free_whitespace + self.free_markup;
-        let ctx = tok.context();
-        let depth = tok.template_depth;
-        return match event {
+    fn handle_event(&mut self, token: Token, free_whitespace: usize) -> ScanControl {
+        let free = free_whitespace + self.free_markup;
+        let depth = token.depth;
+        return match token.event {
             TokenEvent::FreeMarkupEnd {
                 start,
                 end,
                 is_doctype,
                 is_html_doctype,
             } => self.on_free_markup_end(start, end, is_doctype, is_html_doctype, depth, free),
-            TokenEvent::Text { at } => self.on_text(at, ctx, depth),
+            TokenEvent::Text { at } => self.on_text(at, depth),
             TokenEvent::StartTagName { start, tag } => {
-                self.on_start_tag_name(start, tag, ctx, depth, free)
+                self.on_start_tag_name(start, tag, depth, free)
             }
             TokenEvent::StartTagEnd {
                 start,
@@ -107,8 +118,8 @@ impl ScannerState {
                 self_closing,
                 html_is_amp,
                 ..
-            } => self.on_start_tag_end(start, end, tag, self_closing, html_is_amp, ctx, depth),
-            TokenEvent::EndTag { start, tag, .. } => self.on_end_tag(start, tag, ctx, depth, free),
+            } => self.on_start_tag_end(start, end, tag, self_closing, html_is_amp, depth),
+            TokenEvent::EndTag { start, tag, .. } => self.on_end_tag(start, tag, depth, free),
             TokenEvent::RawTextEnd { .. } | TokenEvent::Cdata { .. } => ScanControl::Continue,
         };
     }
@@ -127,7 +138,7 @@ impl ScannerState {
             self.prologue_end = end;
         }
         if is_html_doctype {
-            self.significant_html_evidence.get_or_insert(start - free);
+            record_first(&mut self.significant_html_evidence, start - free);
             if depth == 0 {
                 self.strong_evidence = true;
                 if self.prologue_open {
@@ -140,9 +151,14 @@ impl ScannerState {
     }
 
     #[inline]
-    fn on_text(&mut self, at: usize, ctx: Context, depth: u32) -> ScanControl {
-        let action =
-            decide_non_whitespace_text(self.phase, ctx, depth, self.amp, self.strong_evidence);
+    fn on_text(&mut self, at: usize, depth: u32) -> ScanControl {
+        let action = decide_non_whitespace_text(
+            self.phase,
+            Context::Data,
+            depth,
+            self.amp,
+            self.strong_evidence,
+        );
         if matches!(
             action,
             InjectionAction::InjectBefore | InjectionAction::Stop
@@ -157,36 +173,40 @@ impl ScannerState {
         &mut self,
         start: usize,
         tag: TagClass,
-        ctx: Context,
         depth: u32,
         free: usize,
     ) -> ScanControl {
         if matches!(tag, TagClass::Html | TagClass::Meta) {
-            self.html_evidence.get_or_insert(start);
-            self.significant_html_evidence.get_or_insert(start - free);
+            record_first(&mut self.html_evidence, start);
+            record_first(&mut self.significant_html_evidence, start - free);
         }
         if self.strategy == Strategy::HeadCloseTag && tag == TagClass::Head {
-            self.head_start.get_or_insert(start);
-            self.significant_head_start.get_or_insert(start - free);
+            record_first(&mut self.head_start, start);
+            record_first(&mut self.significant_head_start, start - free);
         }
         if depth == 0 && self.phase == Phase::SearchingHead {
             if matches!(tag, TagClass::Html | TagClass::Head | TagClass::Body) {
                 self.strong_evidence = true;
             }
             if tag == TagClass::Body {
-                self.significant_html_evidence.get_or_insert(start - free);
+                record_first(&mut self.significant_html_evidence, start - free);
             }
             if tag != TagClass::Html {
                 self.prologue_open = false;
             }
         }
-        let action =
-            decide_start_tag_name(self.phase, ctx, depth, self.amp, self.strong_evidence, tag);
+        let action = decide_start_tag_name(
+            self.phase,
+            Context::Tag,
+            depth,
+            self.amp,
+            self.strong_evidence,
+            tag,
+        );
         return self.apply_action(action, start, true);
     }
 
     #[inline]
-    #[allow(clippy::too_many_arguments)]
     fn on_start_tag_end(
         &mut self,
         start: usize,
@@ -194,13 +214,12 @@ impl ScannerState {
         tag: TagClass,
         self_closing: bool,
         html_is_amp: bool,
-        ctx: Context,
         depth: u32,
     ) -> ScanControl {
         let action = decide_start_tag_end(
             self.strategy,
             self.phase,
-            ctx,
+            Context::Tag,
             depth,
             self.amp,
             html_is_amp,
@@ -225,18 +244,11 @@ impl ScannerState {
     }
 
     #[inline]
-    fn on_end_tag(
-        &mut self,
-        start: usize,
-        tag: TagClass,
-        ctx: Context,
-        depth: u32,
-        free: usize,
-    ) -> ScanControl {
+    fn on_end_tag(&mut self, start: usize, tag: TagClass, depth: u32, free: usize) -> ScanControl {
         let action = decide_end_tag(
             self.strategy,
             self.phase,
-            ctx,
+            Context::Tag,
             depth,
             self.amp,
             self.strong_evidence,
@@ -245,7 +257,7 @@ impl ScannerState {
         let closes_head_tag = self.strategy == Strategy::HeadCloseTag && tag == TagClass::Head;
         if action == InjectionAction::InjectBefore {
             if closes_head_tag {
-                self.significant_head_start.get_or_insert(start - free);
+                record_first(&mut self.significant_head_start, start - free);
             } else {
                 self.prologue_open = false;
             }
@@ -431,21 +443,39 @@ impl HeadScanner {
             self.tokenizer.offset += chunk.len();
             return None;
         }
-        let state = &mut self.state;
-        let break_end = self.tokenizer.feed(chunk, &mut |tok, event| {
-            return state.handle_event(tok, event);
-        });
-        if self.state.phase == Phase::Found {
-            let end = break_end.unwrap_or(0);
-            let free = self.total_free();
-            self.state.found_significant =
-                self.state.found_start - free.min(self.state.found_start);
-            return Some(HeadPoint {
-                start: self.state.found_start,
-                end,
-                breaks: self.state.found_breaks,
-            });
-        }
-        return None;
+        let mut index = 0;
+        let mut point = None;
+        #[cfg(kani)]
+        let offset = self.tokenizer.offset;
+        parser_loop!(
+            index < chunk.len(),
+            [index, self.tokenizer, self.state, point],
+            point.is_none() && self.scanning(offset, index, chunk.len()),
+            2 * index + usize::from(self.tokenizer.name_checked),
+            {
+                let Some(token) = self.tokenizer.next_event(chunk, &mut index) else {
+                    break;
+                };
+                let whitespace = self.tokenizer.free_whitespace;
+                match self.state.handle_event(token, whitespace) {
+                    ScanControl::Continue => {}
+                    ScanControl::ContinueIgnoreText => self.tokenizer.ignore_text(),
+                    ScanControl::Break => {
+                        if self.state.phase == Phase::Found {
+                            let start = self.state.found_start;
+                            self.state.found_significant = start.saturating_sub(self.total_free());
+                            point = Some(HeadPoint {
+                                start,
+                                end: token.chunk_end,
+                                breaks: self.state.found_breaks,
+                            });
+                        }
+                        break;
+                    }
+                }
+            }
+        );
+        self.tokenizer.offset += chunk.len();
+        return point;
     }
 }

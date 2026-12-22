@@ -12,6 +12,8 @@
 
 use alloc::vec::Vec;
 
+use super::runs::Run;
+
 pub(super) fn compare_case_insensitive(a: &[u8], b_lower_case: &[u8]) -> bool {
     if a.len() != b_lower_case.len() {
         return false;
@@ -139,6 +141,7 @@ fn is_known_encoding_label(value: &[u8]) -> bool {
 
 /// What a `<meta>` tag is to the placement of the snippet.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub(super) enum MetaKind {
     /// It declares the character encoding of the document, see [`has_encoding_attributes`].
     Encoding,
@@ -322,8 +325,12 @@ fn has_charset_parameter(content: &[u8]) -> bool {
 fn contains_ignore_case(tag: &[u8], needle_lower_case: &[u8]) -> bool {
     let first = needle_lower_case[0];
     let mut offset = 0;
-    while let Some(index) = memchr::memchr2(first, first.to_ascii_uppercase(), &tag[offset..]) {
-        offset += index;
+    let run = Run::Either(first, first.to_ascii_uppercase());
+    while offset < tag.len() {
+        offset += run.prefix(&tag[offset..]);
+        if offset == tag.len() {
+            return false;
+        }
         if tag[offset..].len() >= needle_lower_case.len()
             && tag[offset..offset + needle_lower_case.len()].eq_ignore_ascii_case(needle_lower_case)
         {

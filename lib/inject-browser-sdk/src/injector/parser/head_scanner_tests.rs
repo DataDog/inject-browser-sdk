@@ -151,6 +151,10 @@ fn escaped_script_content() {
     );
     assert_eq!(find("<script><!--</script><head>"), Some((21, 27)));
     assert_eq!(find("<script><!--></script><head>"), Some((22, 28)));
+    for content in ["-script>", "x-script>", "<script></script>xscript>"] {
+        let input = format!("<script><!--{content}abcdefghijkl</script><head>");
+        assert_eq!(find(&input), Some((input.len() - 6, input.len())));
+    }
 }
 
 #[test]
@@ -197,6 +201,40 @@ fn pending_head_tag() {
     assert_eq!(locator.pending_tag_start(), Some(0));
     locator.scan(b" ");
     assert_eq!(locator.pending_tag_start(), None);
+}
+
+#[test]
+fn stop_on_name_consumes_the_chunk_but_not_later_events() {
+    let mut scanner = HeadScanner::new();
+    assert_eq!(scanner.scan(b"<body"), None);
+    assert_eq!(
+        scanner.scan(b"><html><head>"),
+        Some(HeadPoint {
+            start: 0,
+            end: 1,
+            breaks: true,
+        })
+    );
+    assert_eq!(scanner.html_evidence(), None);
+    assert_eq!(scanner.offset(), b"<body><html><head>".len());
+    assert_eq!(scanner.scan(b"<head>"), None);
+    assert_eq!(scanner.offset(), b"<body><html><head><head>".len());
+}
+
+#[test]
+fn text_stop_is_at_the_byte_not_past_it() {
+    let mut scanner = HeadScanner::new();
+    assert_eq!(scanner.scan(b"<html>"), None);
+    assert_eq!(
+        scanner.scan(b"  x<head>"),
+        Some(HeadPoint {
+            start: 8,
+            end: 2,
+            breaks: true,
+        })
+    );
+    assert_eq!(scanner.offset(), b"<html>  x<head>".len());
+    assert_eq!(scanner.found_significant(), b"<html>".len());
 }
 
 /// Scans `input` whole, one byte at a time and split in two everywhere, looking for `target`,

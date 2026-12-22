@@ -104,7 +104,7 @@ mod inner {
     /// intentionally different from the Unix branch, where /proc/self/{cmdline,
     /// environ} can't be trusted from an injected library.
     pub fn detect_process_info(language: &str) -> ProcessInfo {
-        ProcessInfo::detect_global(String::from(language))
+        return ProcessInfo::detect_global(String::from(language));
     }
 
     /// No-op on Windows — no stderr sink is linked in the no_std path.
@@ -177,11 +177,21 @@ pub fn read_stable_configs_with_reader<R: ConfigRead>(
     language: &str,
     debug_logs: bool,
 ) -> Result<StableConfigRead, String> {
+    return read_stable_configs_with_reader_at_paths(reader, language, debug_logs, None, None);
+}
+
+pub(crate) fn read_stable_configs_with_reader_at_paths<R: ConfigRead>(
+    reader: &R,
+    language: &str,
+    debug_logs: bool,
+    local_path: Option<&str>,
+    fleet_path: Option<&str>,
+) -> Result<StableConfigRead, String> {
     let process_info = detect_process_info(language);
     let configurator = Configurator::new(debug_logs);
 
-    let local_path = Configurator::LOCAL_STABLE_CONFIGURATION_PATH;
-    let fleet_path = Configurator::FLEET_STABLE_CONFIGURATION_PATH;
+    let local_path = local_path.unwrap_or(Configurator::LOCAL_STABLE_CONFIGURATION_PATH);
+    let fleet_path = fleet_path.unwrap_or(Configurator::FLEET_STABLE_CONFIGURATION_PATH);
 
     let recording = PresenceRecordingReader {
         inner: reader,
